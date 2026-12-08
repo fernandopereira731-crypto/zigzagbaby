@@ -1,83 +1,358 @@
 -- =============================================================================
--- Zig Zag Baby - 002 Endurecimento de segurança (FASE A)
+-- Zig Zag Baby - 002 Endurecimento de segurança
 -- -----------------------------------------------------------------------------
 -- NÃO EXECUTAR EM PRODUÇÃO SEM AUTORIZAÇÃO EXPRESSA.
+-- Antes de produção: aplicar, reverter e reaplicar em ambiente isolado
+-- (ver scripts/security/LEIA-ME.md).
 --
--- Ordem: 1) backup  2) ESTE ARQUIVO  3) publicar frontend  4) 003_*.sql
--- Reversão: 002_rollback.sql
+-- Implantação:  backup -> 002 -> publicar frontend -> 003
+-- Reversão:     003_rollback -> reverter frontend -> 002_rollback
+-- Emergência:   002_emergency_checkout.sql (ver LEIA-ME.md)
 --
--- Este arquivo:
---   * não exclui nenhum registro;
---   * guarda a definição original de cada função/política alterada em
---     zz_backup.security_hardening (usada pelo rollback);
---   * é compatível com o frontend ATUAL (a nova create_order aceita a mesma
---     chamada antiga), então o site continua vendendo entre os passos 2 e 3.
--- Tudo roda numa única transação: se qualquer passo falhar, nada é aplicado.
+-- Garantias:
+--   * Transação única: qualquer falha desfaz tudo.
+--   * Não exclui nem altera registros de pedidos, clientes, estoque, cupons,
+--     caixa ou financeiro. Não remove colunas.
+--   * Controle de aplicação em zz_backup.migration_runs (índice único impede
+--     duas aplicações abertas, inclusive simultâneas).
+--   * Backup de cada função (DDL, dono, ACL com opções de concessão) e de cada
+--     política das tabelas alteradas, mantido mesmo após o rollback.
+--   * Compatível com o frontend atual e com o novo.
 -- =============================================================================
 
 begin;
 
 -- -----------------------------------------------------------------------------
--- 0. Ponto de restauração das definições alteradas
+-- 0. Infraestrutura de controle e backup (reutilizada por 003 e rollbacks)
 -- -----------------------------------------------------------------------------
 create schema if not exists zz_backup;
 revoke all on schema zz_backup from public, anon, authenticated;
 
-create table if not exists zz_backup.security_hardening (
+create table if not exists zz_backup.migration_runs (
   id bigserial primary key,
-  kind text not null,          -- function | grant | policy
-  name text not null,
+  migration text not null,
+  applied_at timestamptz not null default now(),
+  applied_by text not null default current_user,
+  emergency_checkout_at timestamptz,
+  rolled_back_at timestamptz,
+  recovery_confirmed_at timestamptz
+);
+create unique index if not exists migration_runs_one_open_uidx
+  on zz_backup.migration_runs (migration) where rolled_back_at is null;
+
+create table if not exists zz_backup.objects (
+  id bigserial primary key,
+  run_id bigint not null references zz_backup.migration_runs (id),
+  kind text not null check (kind in ('function', 'policy', 'created')),
+  object_name text not null,
   ddl text not null,
+  owner_name text,
+  acl aclitem[],
   saved_at timestamptz not null default now()
 );
-revoke all on zz_backup.security_hardening from public, anon, authenticated;
 
--- Impede aplicar duas vezes por cima do próprio backup.
-do $$
+revoke all on all tables in schema zz_backup from public, anon, authenticated;
+revoke all on all sequences in schema zz_backup from public, anon, authenticated;
+
+lock table zz_backup.migration_runs in exclusive mode;
+
+create or replace function zz_backup.open_run(p_migration text)
+returns bigint
+language sql
+stable
+set search_path = ''
+as $$
+  select r.id from zz_backup.migration_runs r
+  where r.migration = p_migration and r.rolled_back_at is null;
+$$;
+
+create or replace function zz_backup.role_sql(p_role oid)
+returns text
+language sql
+stable
+set search_path = ''
+as $$
+  select case when p_role = 0 then 'public'
+              else pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(p_role)) end;
+$$;
+
+create or replace function zz_backup.capture_functions(p_run bigint, p_schema text, p_names text[])
+returns integer
+language plpgsql
+set search_path = ''
+as $$
+declare n integer;
 begin
-  if exists (select 1 from zz_backup.security_hardening) then
-    raise exception 'Migração 002 já aplicada (backup existente). Rode o rollback antes de reaplicar.';
+  insert into zz_backup.objects (run_id, kind, object_name, ddl, owner_name, acl)
+  select p_run, 'function', p.oid::pg_catalog.regprocedure::text,
+         pg_catalog.pg_get_functiondef(p.oid),
+         pg_catalog.pg_get_userbyid(p.proowner), p.proacl
+  from pg_catalog.pg_proc p
+  join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = p_schema and p.proname = any (p_names);
+  get diagnostics n = row_count;
+  return n;
+end;
+$$;
+
+create or replace function zz_backup.capture_policies(p_run bigint, p_schema text, p_table text)
+returns integer
+language plpgsql
+set search_path = ''
+as $$
+declare n integer;
+begin
+  insert into zz_backup.objects (run_id, kind, object_name, ddl)
+  select p_run, 'policy',
+         pg_catalog.format('%I.%I.%I', pol.schemaname, pol.tablename, pol.policyname),
+         pg_catalog.format('create policy %I on %I.%I as %s for %s to %s%s%s',
+           pol.policyname, pol.schemaname, pol.tablename, pol.permissive, pol.cmd,
+           (select pg_catalog.string_agg(case when r::text = 'public' then 'public'
+                                              else pg_catalog.quote_ident(r::text) end, ', ')
+              from pg_catalog.unnest(pol.roles) r),
+           case when pol.qual is not null then ' using (' || pol.qual || ')' else '' end,
+           case when pol.with_check is not null then ' with check (' || pol.with_check || ')' else '' end)
+  from pg_catalog.pg_policies pol
+  where pol.schemaname = p_schema and pol.tablename = p_table;
+  get diagnostics n = row_count;
+  return n;
+end;
+$$;
+
+create or replace function zz_backup.drop_policies(p_schema text, p_table text)
+returns integer
+language plpgsql
+set search_path = ''
+as $$
+declare r record; n integer := 0;
+begin
+  for r in select pol.policyname from pg_catalog.pg_policies pol
+           where pol.schemaname = p_schema and pol.tablename = p_table
+  loop
+    execute pg_catalog.format('drop policy %I on %I.%I', r.policyname, p_schema, p_table);
+    n := n + 1;
+  end loop;
+  return n;
+end;
+$$;
+
+-- Registra um objeto criado pela migração com o comando que o desfaz.
+create or replace function zz_backup.record_created(p_run bigint, p_name text, p_drop_ddl text)
+returns void
+language sql
+set search_path = ''
+as $$
+  insert into zz_backup.objects (run_id, kind, object_name, ddl)
+  values (p_run, 'created', p_name, p_drop_ddl);
+$$;
+
+create or replace function zz_backup.record_created_function(p_run bigint, p_sig text)
+returns void
+language plpgsql
+set search_path = ''
+as $$
+declare v_sig text := p_sig::pg_catalog.regprocedure::text;
+begin
+  perform zz_backup.record_created(p_run, v_sig, pg_catalog.format('drop function if exists %s', v_sig));
+end;
+$$;
+
+-- Restaura dono e ACL exatos de uma função (inclui WITH GRANT OPTION).
+create or replace function zz_backup.restore_function_acl(p_sig text, p_owner text, p_acl aclitem[])
+returns void
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_oid oid := p_sig::pg_catalog.regprocedure;
+  v_owner oid;
+  g record;
+begin
+  select r.oid into strict v_owner from pg_catalog.pg_roles r where r.rolname = p_owner;
+  execute pg_catalog.format('alter function %s owner to %I', p_sig, p_owner);
+
+  for g in select distinct a.grantee
+           from pg_catalog.pg_proc p,
+                pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+           where p.oid = v_oid
+  loop
+    execute pg_catalog.format('revoke all on function %s from %s cascade', p_sig, zz_backup.role_sql(g.grantee));
+  end loop;
+
+  for g in select a.grantee, a.privilege_type, a.is_grantable
+           from pg_catalog.aclexplode(coalesce(p_acl, pg_catalog.acldefault('f', v_owner))) a
+  loop
+    execute pg_catalog.format('grant %s on function %s to %s%s',
+      g.privilege_type, p_sig, zz_backup.role_sql(g.grantee),
+      case when g.is_grantable then ' with grant option' else '' end);
+  end loop;
+end;
+$$;
+
+revoke all on all functions in schema zz_backup from public, anon, authenticated;
+
+-- -----------------------------------------------------------------------------
+-- 1. Verificações prévias (falham fechado; nada é alterado se falharem)
+-- -----------------------------------------------------------------------------
+do $$
+declare
+  v_t text;
+  v_def text;
+  v_fn record;
+  v_type text;
+begin
+  if zz_backup.open_run('002') is not null then
+    raise exception 'A migração 002 já está aplicada (zz_backup.migration_runs). Para reaplicar, execute antes o 002_rollback.sql.';
+  end if;
+  if to_regclass('zz_backup.security_hardening') is not null then
+    raise exception 'Existe zz_backup.security_hardening de uma versão anterior desta migração. Revise o estado do banco antes de continuar.';
+  end if;
+
+  foreach v_t in array array['admin_profiles', 'orders', 'order_items', 'products', 'product_variants', 'coupons', 'product_images']
+  loop
+    if to_regclass('public.' || v_t) is null then
+      raise exception 'Tabela public.% não encontrada.', v_t;
+    end if;
+  end loop;
+  foreach v_t in array array['admin_profiles', 'orders', 'order_items', 'coupons']
+  loop
+    if not (select c.relrowsecurity from pg_class c where c.oid = ('public.' || v_t)::regclass) then
+      raise exception 'RLS desativada em public.%. Revise antes de aplicar.', v_t;
+    end if;
+  end loop;
+
+  select data_type into v_type from information_schema.columns
+   where table_schema = 'public' and table_name = 'orders' and column_name = 'origin';
+  if v_type is null or v_type not in ('text', 'character varying') then
+    raise exception 'Coluna public.orders.origin ausente ou de tipo inesperado (%).', coalesce(v_type, 'ausente');
+  end if;
+  for v_def in select pg_get_constraintdef(c.oid) from pg_constraint c
+               where c.conrelid = 'public.orders'::regclass and c.contype = 'c'
+                 and pg_get_constraintdef(c.oid) ~ '\morigin\M'
+  loop
+    if v_def !~ '''site''' then
+      raise exception 'Restrição de public.orders.origin não aceita ''site'': %', v_def;
+    end if;
+  end loop;
+
+  select p.prosecdef, p.prosrc into v_fn from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+   where n.nspname = 'public' and p.proname = 'is_admin' and p.pronargs = 0;
+  if not found then
+    raise exception 'Função public.is_admin() não encontrada.';
+  end if;
+  if not v_fn.prosecdef then
+    raise exception 'public.is_admin() precisa ser SECURITY DEFINER (evita recursão de RLS em admin_profiles).';
+  end if;
+  if v_fn.prosrc !~* 'is_active' then
+    raise exception 'public.is_admin() não verifica is_active: funcionários desativados manteriam acesso. Revise antes de aplicar.';
+  end if;
+
+  if exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+             where (n.nspname = 'public' and p.proname like 'zz\_%') or n.nspname = 'zz_private') then
+    raise exception 'Existem funções zz_* de uma aplicação anterior. Revise antes de aplicar.';
+  end if;
+  if to_regclass('public.order_number_seq') is null then
+    raise exception 'Sequência public.order_number_seq não encontrada.';
   end if;
 end $$;
 
--- Funções que serão substituídas ou terão permissões alteradas
-insert into zz_backup.security_hardening (kind, name, ddl)
-select 'function', p.oid::regprocedure::text, pg_get_functiondef(p.oid)
-from pg_proc p
-join pg_namespace n on n.oid = p.pronamespace
-where n.nspname = 'public'
-  and p.proname in ('create_order', 'get_orders_by_email', 'increment_coupon_usage');
-
-insert into zz_backup.security_hardening (kind, name, ddl)
-select 'grant', p.oid::regprocedure::text,
-       format('grant execute on function %s to %s;',
-              p.oid::regprocedure,
-              case when a.grantee = 0 then 'public' else quote_ident(r.rolname) end)
-from pg_proc p
-join pg_namespace n on n.oid = p.pronamespace
-cross join lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-left join pg_roles r on r.oid = a.grantee
-where n.nspname = 'public'
-  and p.proname in ('create_order', 'get_orders_by_email', 'increment_coupon_usage')
-  and a.privilege_type = 'EXECUTE';
-
--- Políticas que serão removidas/substituídas nesta fase
-insert into zz_backup.security_hardening (kind, name, ddl)
-select 'policy', format('%I.%I.%I', schemaname, tablename, policyname),
-       format('create policy %I on %I.%I as %s for %s to %s%s%s;',
-              policyname, schemaname, tablename, permissive, cmd,
-              array_to_string(roles, ', '),
-              case when qual is not null then ' using (' || qual || ')' else '' end,
-              case when with_check is not null then ' with check (' || with_check || ')' else '' end)
-from pg_policies
-where schemaname = 'public'
-  and (
-    (tablename in ('orders', 'order_items') and cmd = 'INSERT')
-    or (tablename = 'admin_profiles' and cmd = 'UPDATE')
-  );
+insert into zz_backup.migration_runs (migration) values ('002');
 
 -- -----------------------------------------------------------------------------
--- 1. Funcionários: cargo, status, ID e e-mail só pelo proprietário
+-- 2. Backup das definições atuais
+-- -----------------------------------------------------------------------------
+select zz_backup.capture_functions(zz_backup.open_run('002'), 'public',
+  array['create_order', 'get_orders_by_email', 'increment_coupon_usage',
+        'is_owner', 'validate_coupon', 'claim_guest_order']);
+select zz_backup.capture_policies(zz_backup.open_run('002'), 'public', t)
+  from unnest(array['admin_profiles', 'orders', 'order_items']) t;
+
+-- -----------------------------------------------------------------------------
+-- 3. Schema privado: segredos e dados de controle fora do alcance da API
+--    (não exposto pelo PostgREST; sem USAGE para anon/authenticated).
+--    Mantido após rollback para não perder vínculos e chaves já emitidas.
+-- -----------------------------------------------------------------------------
+create schema if not exists zz_private;
+revoke all on schema zz_private from public, anon, authenticated;
+
+create table if not exists zz_private.app_secrets (
+  name text primary key,
+  value bytea not null,
+  created_at timestamptz not null default now()
+);
+-- 2 UUIDs v4 (gen_random_uuid usa o gerador criptográfico do PostgreSQL).
+insert into zz_private.app_secrets (name, value)
+values ('order_claim', decode(replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', ''), 'hex'))
+on conflict (name) do nothing;
+
+-- Uma linha por pedido do site: chave de idempotência vinculada ao comprador e
+-- ao conteúdo, e se o pedido pode ser vinculado por código.
+create table if not exists zz_private.order_requests (
+  order_id uuid primary key references public.orders (id) on delete cascade,
+  idempotency_key uuid unique,
+  request_fingerprint text not null,
+  requester_id uuid,
+  claimable boolean not null default false,
+  claimed_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists zz_private.order_claim_attempts (
+  id bigserial primary key,
+  user_id uuid not null,
+  order_ref text not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists order_claim_attempts_user_idx on zz_private.order_claim_attempts (user_id, created_at);
+create index if not exists order_claim_attempts_order_idx on zz_private.order_claim_attempts (order_ref, created_at);
+create index if not exists order_claim_attempts_created_idx on zz_private.order_claim_attempts (created_at);
+
+revoke all on all tables in schema zz_private from public, anon, authenticated;
+revoke all on all sequences in schema zz_private from public, anon, authenticated;
+
+-- Telefone normalizado (só dígitos, sem DDI 55). Público: função pura usada no índice.
+create function public.zz_normalize_phone(p text)
+returns text
+language sql
+immutable
+parallel safe
+set search_path = ''
+as $$
+  select case when length(d) in (12, 13) and left(d, 2) = '55' then substr(d, 3) else d end
+  from (select regexp_replace(coalesce(p, ''), '\D', '', 'g') as d) s;
+$$;
+
+create index if not exists orders_pending_phone_idx
+  on public.orders (public.zz_normalize_phone(customer_phone), created_at)
+  where status = 'pending';
+
+create function zz_private.normalize_claim_code(p text)
+returns text
+language sql
+immutable
+set search_path = ''
+as $$
+  select upper(regexp_replace(coalesce(p, ''), '[^A-Za-z0-9]', '', 'g'));
+$$;
+
+-- Código de vinculação derivado do ID do pedido com um segredo do servidor:
+-- estável entre reenvios, nunca armazenado, 80 bits (16 símbolos de 32).
+create function zz_private.claim_code_for(p_order_id uuid)
+returns text
+language sql
+stable
+set search_path = ''
+as $$
+  select regexp_replace(
+           string_agg(substr('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', (get_byte(h.d, i) & 31) + 1, 1), '' order by i),
+           '^(.{4})(.{4})(.{4})(.{4})$', '\1-\2-\3-\4')
+  from (select sha256(s.value || sha256(s.value || convert_to(p_order_id::text, 'UTF8'))) as d
+          from zz_private.app_secrets s where s.name = 'order_claim') h
+  cross join generate_series(0, 15) as i;
+$$;
+
+-- -----------------------------------------------------------------------------
+-- 4. Funcionários (admin_profiles)
 -- -----------------------------------------------------------------------------
 create or replace function public.is_owner()
 returns boolean
@@ -94,170 +369,122 @@ $$;
 revoke all on function public.is_owner() from public, anon;
 grant execute on function public.is_owner() to authenticated;
 
-create or replace function public.zz_guard_admin_profile_update()
+create function zz_private.guard_admin_profiles()
 returns trigger
 language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  v_api boolean := coalesce(auth.role(), '') in ('anon', 'authenticated');
 begin
-  -- SQL Editor / service role (sem JWT de usuário): manutenção liberada.
-  if coalesce(auth.role(), '') not in ('anon', 'authenticated') then
-    return new;
-  end if;
+  -- Serializa toda alteração de funcionários: a checagem do último
+  -- proprietário vê o resultado de transações concorrentes já confirmadas.
+  perform pg_advisory_xact_lock(hashtextextended('zz_admin_profiles', 0));
 
-  if new.id is distinct from old.id or new.created_at is distinct from old.created_at then
-    raise exception 'Alteração não permitida.' using errcode = '42501';
-  end if;
-
-  if public.is_owner() then
-    -- Não deixa a loja sem nenhum proprietário ativo.
-    if old.role = 'owner' and old.is_active
-       and (new.role is distinct from 'owner' or not new.is_active)
-       and not exists (
-         select 1 from public.admin_profiles a
-         where a.role = 'owner' and a.is_active and a.id <> old.id
-       ) then
-      raise exception 'A loja precisa de pelo menos um proprietário ativo.' using errcode = '42501';
+  if v_api then
+    if tg_op = 'INSERT' then
+      if not public.is_owner() then
+        raise exception 'Somente o proprietário pode cadastrar funcionários.' using errcode = '42501';
+      end if;
+    elsif tg_op = 'DELETE' then
+      if not public.is_owner() then
+        raise exception 'Somente o proprietário pode remover funcionários.' using errcode = '42501';
+      end if;
+    else
+      if new.id is distinct from old.id or new.created_at is distinct from old.created_at then
+        raise exception 'Alteração não permitida.' using errcode = '42501';
+      end if;
+      if not public.is_owner() then
+        if old.id is distinct from auth.uid() or not old.is_active then
+          raise exception 'Sem permissão para alterar este perfil.' using errcode = '42501';
+        end if;
+        -- Lista explícita: funcionário só altera o próprio nome.
+        if (to_jsonb(new) - array['full_name', 'updated_at']) is distinct from
+           (to_jsonb(old) - array['full_name', 'updated_at']) then
+          raise exception 'Funcionários só podem alterar o próprio nome.' using errcode = '42501';
+        end if;
+        if new.full_name is null or length(btrim(new.full_name)) not between 2 and 120 then
+          raise exception 'Nome inválido.' using errcode = '22023';
+        end if;
+      end if;
     end if;
-    return new;
   end if;
 
-  -- Funcionário comum: só a própria linha, só se ativo, só campos pessoais.
-  if old.id is distinct from auth.uid() or not old.is_active then
-    raise exception 'Sem permissão para alterar este perfil.' using errcode = '42501';
+  -- Vale para todos (inclusive manutenção): sempre resta um proprietário ativo.
+  if tg_op in ('UPDATE', 'DELETE') and old.role = 'owner' and old.is_active
+     and (tg_op = 'DELETE' or new.role is distinct from 'owner' or not new.is_active)
+     and not exists (
+       select 1 from public.admin_profiles a
+       where a.role = 'owner' and a.is_active and a.id <> old.id
+     ) then
+    raise exception 'A loja precisa de pelo menos um proprietário ativo.' using errcode = '42501';
   end if;
-  if new.role is distinct from old.role
-     or new.is_active is distinct from old.is_active
-     or new.email is distinct from old.email then
-    raise exception 'Somente o proprietário pode alterar cargo, status ou e-mail.' using errcode = '42501';
+
+  if tg_op = 'DELETE' then
+    return old;
   end if;
   return new;
 end;
 $$;
-revoke all on function public.zz_guard_admin_profile_update() from public, anon, authenticated;
 
-drop trigger if exists zz_guard_admin_profile_update on public.admin_profiles;
-create trigger zz_guard_admin_profile_update
-  before update on public.admin_profiles
-  for each row execute function public.zz_guard_admin_profile_update();
+create trigger zz_guard_admin_profiles
+  before insert or update or delete on public.admin_profiles
+  for each row execute function zz_private.guard_admin_profiles();
 
-do $$
-declare r record;
-begin
-  for r in select policyname from pg_policies
-           where schemaname = 'public' and tablename = 'admin_profiles' and cmd = 'UPDATE'
-  loop
-    execute format('drop policy %I on public.admin_profiles', r.policyname);
-  end loop;
-end $$;
+-- Todas as políticas antigas (inclusive FOR ALL) saem; o backup guarda cada uma.
+select zz_backup.drop_policies('public', 'admin_profiles');
 
-create policy admin_profiles_update_self_active on public.admin_profiles
+create policy zz_admin_profiles_select on public.admin_profiles
+  for select to authenticated using (public.is_admin());
+create policy zz_admin_profiles_insert_owner on public.admin_profiles
+  for insert to authenticated with check (public.is_owner());
+create policy zz_admin_profiles_update_self on public.admin_profiles
   for update to authenticated
   using (id = auth.uid() and is_active)
   with check (id = auth.uid() and is_active);
-
-create policy admin_profiles_update_owner on public.admin_profiles
-  for update to authenticated
-  using (public.is_owner())
-  with check (public.is_owner());
-
-create policy admin_profiles_select_owner on public.admin_profiles
-  for select to authenticated
-  using (public.is_owner());
+create policy zz_admin_profiles_update_owner on public.admin_profiles
+  for update to authenticated using (public.is_owner()) with check (public.is_owner());
+create policy zz_admin_profiles_delete_owner on public.admin_profiles
+  for delete to authenticated using (public.is_owner());
 
 -- -----------------------------------------------------------------------------
--- 2. Pedidos: nada de INSERT direto vindo do site
+-- 5. Pedidos: só administradores escrevem; cliente só lê o que é seu
 -- -----------------------------------------------------------------------------
-do $$
-declare r record;
-begin
-  for r in select tablename, policyname from pg_policies
-           where schemaname = 'public' and tablename in ('orders', 'order_items') and cmd = 'INSERT'
-  loop
-    execute format('drop policy %I on public.%I', r.policyname, r.tablename);
-  end loop;
-end $$;
+select zz_backup.drop_policies('public', 'orders');
+select zz_backup.drop_policies('public', 'order_items');
 
--- Pedidos manuais do painel continuam funcionando para administradores.
-create policy orders_insert_admin on public.orders
+create policy zz_orders_select_admin on public.orders
+  for select to authenticated using (public.is_admin());
+create policy zz_orders_select_own on public.orders
+  for select to authenticated using (profile_id = auth.uid());
+create policy zz_orders_insert_admin on public.orders
   for insert to authenticated with check (public.is_admin());
-create policy order_items_insert_admin on public.order_items
+create policy zz_orders_update_admin on public.orders
+  for update to authenticated using (public.is_admin()) with check (public.is_admin());
+create policy zz_orders_delete_admin on public.orders
+  for delete to authenticated using (public.is_admin());
+
+create policy zz_order_items_select_admin on public.order_items
+  for select to authenticated using (public.is_admin());
+create policy zz_order_items_select_own on public.order_items
+  for select to authenticated using (
+    exists (select 1 from public.orders o where o.id = order_id and o.profile_id = auth.uid()));
+create policy zz_order_items_insert_admin on public.order_items
   for insert to authenticated with check (public.is_admin());
-
--- Colunas novas (não alteram pedidos existentes)
-alter table public.orders add column if not exists idempotency_key uuid;
-alter table public.orders add column if not exists claim_code_hash text;
-
-create unique index if not exists orders_idempotency_key_uidx
-  on public.orders (idempotency_key) where idempotency_key is not null;
-
--- Configurações de preço da loja (valores atuais da create_order: tudo 0)
-alter table public.store_settings add column if not exists pix_discount_rate numeric(5,4) not null default 0;
-alter table public.store_settings add column if not exists gift_wrap_fee numeric(10,2) not null default 0;
-alter table public.store_settings add column if not exists scheduled_delivery_fee numeric(10,2) not null default 0;
-
--- Telefone normalizado (só dígitos, sem DDI 55)
-create or replace function public.zz_normalize_phone(p text)
-returns text
-language sql
-immutable
-parallel safe
-set search_path = ''
-as $$
-  select case when length(d) in (12, 13) and left(d, 2) = '55' then substr(d, 3) else d end
-  from (select regexp_replace(coalesce(p, ''), '\D', '', 'g') as d) s;
-$$;
-
-create index if not exists orders_pending_phone_idx
-  on public.orders (public.zz_normalize_phone(customer_phone), created_at)
-  where status = 'pending';
-
-create or replace function public.zz_claim_hash(p_code text)
-returns text
-language sql
-immutable
-set search_path = ''
-as $$
-  select encode(sha256(convert_to(upper(regexp_replace(coalesce(p_code, ''), '[^A-Za-z0-9]', '', 'g')), 'UTF8')), 'hex');
-$$;
-revoke all on function public.zz_claim_hash(text) from public, anon, authenticated;
-
-create or replace function public.zz_new_claim_code()
-returns text
-language sql
-volatile
-set search_path = ''
-as $$
-  select regexp_replace(upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 12)),
-                        '(.{4})(.{4})(.{4})', '\1-\2-\3');
-$$;
-revoke all on function public.zz_new_claim_code() from public, anon, authenticated;
-
--- Configurações de preço (lidas pela create_order)
-create or replace function public.zz_pricing_settings(
-  out pix_rate numeric, out gift_fee numeric, out scheduled_fee numeric)
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select
-    coalesce((select least(greatest(s.pix_discount_rate, 0), 0.5) from public.store_settings s where s.id = true), 0),
-    coalesce((select greatest(s.gift_wrap_fee, 0) from public.store_settings s where s.id = true), 0),
-    coalesce((select greatest(s.scheduled_delivery_fee, 0) from public.store_settings s where s.id = true), 0);
-$$;
-revoke all on function public.zz_pricing_settings() from public, anon, authenticated;
+create policy zz_order_items_update_admin on public.order_items
+  for update to authenticated using (public.is_admin()) with check (public.is_admin());
+create policy zz_order_items_delete_admin on public.order_items
+  for delete to authenticated using (public.is_admin());
 
 -- -----------------------------------------------------------------------------
--- 3. Cupons: avaliação única no servidor
+-- 6. Cupons: avaliação única no servidor
 -- -----------------------------------------------------------------------------
-create or replace function public.zz_eval_coupon(
+create function zz_private.eval_coupon(
   p_code text, p_subtotal numeric,
   out coupon_id uuid, out coupon_code text, out discount numeric, out ok boolean, out message text)
 language plpgsql
 stable
-security definer
 set search_path = ''
 as $$
 declare
@@ -270,8 +497,7 @@ begin
     message := 'Cupom inválido.';
     return;
   end if;
-
-  select * into c from public.coupons x where upper(x.code) = v_code limit 1;
+  select * into c from public.coupons x where upper(x.code) = v_code order by x.created_at limit 1;
   if not found then
     message := 'Cupom inválido.';
     return;
@@ -292,7 +518,6 @@ begin
     message := 'Pedido mínimo de R$ ' || replace(to_char(c.min_order, 'FM999999990.00'), '.', ',') || ' para usar este cupom.';
     return;
   end if;
-
   coupon_id := c.id;
   coupon_code := c.code;
   if c.discount_type = 'fixed' then
@@ -305,7 +530,6 @@ begin
   message := 'Cupom aplicado!';
 end;
 $$;
-revoke all on function public.zz_eval_coupon(text, numeric) from public, anon, authenticated;
 
 -- Validação pública de UM código digitado (não lista cupons).
 create or replace function public.validate_coupon(p_code text, p_subtotal numeric)
@@ -319,12 +543,12 @@ declare
   r record;
   c record;
 begin
-  select * into r from public.zz_eval_coupon(p_code, greatest(coalesce(p_subtotal, 0), 0));
+  select * into r from zz_private.eval_coupon(p_code, greatest(coalesce(p_subtotal, 0), 0));
   if not r.ok then
     return jsonb_build_object('valid', false, 'message', r.message);
   end if;
   select x.code, x.discount_type, x.discount_value, x.min_order into c
-  from public.coupons x where x.id = r.coupon_id;
+    from public.coupons x where x.id = r.coupon_id;
   return jsonb_build_object(
     'valid', true, 'message', r.message, 'code', c.code,
     'discount_type', c.discount_type, 'discount_value', c.discount_value,
@@ -334,11 +558,8 @@ $$;
 revoke all on function public.validate_coupon(text, numeric) from public;
 grant execute on function public.validate_coupon(text, numeric) to anon, authenticated;
 
--- Incremento direto de uso: só interno (a create_order faz o controle).
-revoke execute on function public.increment_coupon_usage(text) from public, anon, authenticated;
-
 -- -----------------------------------------------------------------------------
--- 4. Nova create_order
+-- 7. Nova create_order
 -- -----------------------------------------------------------------------------
 do $$
 declare r record;
@@ -370,6 +591,16 @@ security definer
 set search_path = ''
 as $$
 declare
+  -- Valores comerciais vigentes: iguais ao checkout (todas as entregas grátis,
+  -- sem embrulho e sem desconto Pix no pedido) e à create_order anterior.
+  -- O painel não possui configuração para eles; alterar aqui exige alterar o
+  -- checkout junto. pix_price do produto é apenas exibido no catálogo.
+  c_pix_discount_rate constant numeric := 0;
+  c_gift_wrap_fee constant numeric := 0;
+  c_scheduled_fee constant numeric := 0;
+  c_max_lines constant int := 30;
+  c_max_units_per_product constant int := 20;
+
   v_uid uuid := auth.uid();
   v_name text := btrim(coalesce(p_customer->>'name', ''));
   v_email text := lower(btrim(coalesce(p_customer->>'email', '')));
@@ -377,11 +608,13 @@ declare
   v_phone text := public.zz_normalize_phone(p_customer->>'phone');
   v_notes text := nullif(btrim(coalesce(p_notes, '')), '');
   v_gift boolean := coalesce(p_gift_wrap, false);
-  v_pix boolean := (p_payment_method = 'pix');
+  v_coupon_in text := nullif(upper(btrim(coalesce(p_coupon_code, ''))), '');
   v_address jsonb := null;
-  s record;
-  c record;
+  v_fp text;
+  v_req record;
   v_existing record;
+  c record;
+  r record;
   v_item jsonb;
   v_product public.products%rowtype;
   v_variant public.product_variants%rowtype;
@@ -390,26 +623,29 @@ declare
   v_qty int;
   v_size text;
   v_color text;
+  v_color_match text;
   v_colors text[];
+  v_cnt int;
   v_unit numeric;
+  v_parsed jsonb := '[]'::jsonb;
   v_lines jsonb := '[]'::jsonb;
+  v_distinct int;
+  v_locked int;
   v_subtotal numeric := 0;
   v_items_count int := 0;
   v_delivery_fee numeric := 0;
   v_gift_fee numeric := 0;
   v_coupon_disc numeric := 0;
-  v_coupon_id uuid := null;
   v_coupon_code text := null;
   v_pix_disc numeric := 0;
-  v_base_total numeric := 0;
-  v_total numeric := 0;
-  v_discount numeric := 0;
+  v_base_total numeric;
+  v_total numeric;
+  v_discount numeric;
   v_recent int;
   v_order_id uuid;
   v_order_number text;
-  v_claim_code text := null;
 begin
-  -- ---------- validação dos dados do cliente ----------
+  -- ---------- dados do cliente ----------
   if p_customer is null or jsonb_typeof(p_customer) <> 'object' then
     raise exception 'Dados do cliente inválidos.' using errcode = 'P0001';
   end if;
@@ -425,6 +661,9 @@ begin
   if v_notes is not null and length(v_notes) > 1000 then
     raise exception 'As observações podem ter no máximo 1000 caracteres.' using errcode = 'P0001';
   end if;
+  if v_coupon_in is not null and length(v_coupon_in) > 40 then
+    raise exception 'Cupom inválido.' using errcode = 'P0001';
+  end if;
   if p_payment_method is null or p_payment_method not in ('cash', 'pix', 'card') then
     raise exception 'Forma de pagamento inválida.' using errcode = 'P0001';
   end if;
@@ -434,7 +673,7 @@ begin
   if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
     raise exception 'Carrinho vazio' using errcode = 'P0001';
   end if;
-  if jsonb_array_length(p_items) > 30 then
+  if jsonb_array_length(p_items) > c_max_lines then
     raise exception 'O carrinho tem itens demais. Divida a compra em mais de um pedido.' using errcode = 'P0001';
   end if;
 
@@ -457,32 +696,60 @@ begin
     end if;
   end if;
 
-  -- ---------- idempotência: mesma chave = mesmo pedido ----------
+  -- ---------- leitura dos itens (sem acesso ao banco) ----------
+  for v_item in select value from jsonb_array_elements(p_items)
+  loop
+    if jsonb_typeof(v_item) <> 'object' then
+      raise exception 'Item do carrinho inválido.' using errcode = 'P0001';
+    end if;
+    begin
+      v_pid := (v_item->>'product_id')::uuid;
+      v_vid := nullif(btrim(coalesce(v_item->>'variant_id', '')), '')::uuid;
+      v_qty := (v_item->>'quantity')::int;
+    exception when others then
+      raise exception 'Item do carrinho inválido.' using errcode = 'P0001';
+    end;
+    if v_pid is null then
+      raise exception 'Item do carrinho inválido.' using errcode = 'P0001';
+    end if;
+    if v_qty is null or v_qty < 1 or v_qty > c_max_units_per_product then
+      raise exception 'Quantidade inválida (máximo de % unidades por produto).', c_max_units_per_product using errcode = 'P0001';
+    end if;
+    v_parsed := v_parsed || jsonb_build_array(jsonb_build_object(
+      'product_id', v_pid, 'variant_id', v_vid, 'qty', v_qty,
+      'size', nullif(left(btrim(coalesce(v_item->>'size', '')), 40), ''),
+      'color', nullif(left(btrim(coalesce(v_item->>'color', '')), 60), '')));
+  end loop;
+
+  -- ---------- idempotência vinculada ao comprador e ao conteúdo ----------
+  v_fp := encode(sha256(convert_to(jsonb_build_object(
+            'buyer', coalesce(v_uid::text, 'guest'),
+            'name', lower(v_name), 'email', v_email, 'phone', v_phone,
+            'address', v_address,
+            'items', (select jsonb_agg(x order by x::text) from jsonb_array_elements(v_parsed) x),
+            'payment', p_payment_method, 'delivery', p_delivery_method,
+            'gift', v_gift, 'coupon', v_coupon_in, 'notes', v_notes)::text, 'UTF8')), 'hex');
+
   if p_idempotency_key is not null then
     perform pg_advisory_xact_lock(hashtextextended('zz_order_key:' || p_idempotency_key::text, 0));
-    select o.id, o.order_number, o.subtotal, o.discount, o.shipping, o.gift_fee,
-           o.total, o.customer_phone, o.profile_id
-      into v_existing
-      from public.orders o
-     where o.idempotency_key = p_idempotency_key;
+    select q.order_id, q.request_fingerprint, q.requester_id, q.claimable into v_req
+      from zz_private.order_requests q where q.idempotency_key = p_idempotency_key;
     if found then
-      -- A chave sozinha não basta: precisa ser o mesmo comprador.
-      if public.zz_normalize_phone(v_existing.customer_phone) <> v_phone
-         or (v_existing.profile_id is not null and v_existing.profile_id is distinct from v_uid) then
-        raise exception 'Não foi possível concluir o pedido. Recarregue a página e tente novamente.' using errcode = 'P0001';
+      -- A chave sozinha não basta: mesmo comprador e mesma compra.
+      if v_req.request_fingerprint <> v_fp or v_req.requester_id is distinct from v_uid then
+        raise exception 'Esta tentativa de compra não confere com a original. Recarregue a página e tente novamente.'
+          using errcode = 'P0001';
       end if;
-      if v_existing.profile_id is null then
-        v_claim_code := public.zz_new_claim_code();
-        update public.orders set claim_code_hash = public.zz_claim_hash(v_claim_code)
-         where id = v_existing.id;
-      end if;
+      select o.id, o.order_number, o.subtotal, o.discount, o.shipping, o.gift_fee, o.total, o.profile_id
+        into v_existing from public.orders o where o.id = v_req.order_id;
       return jsonb_build_object(
         'id', v_existing.id, 'order_number', v_existing.order_number,
         'subtotal', v_existing.subtotal, 'discount', v_existing.discount,
         'shipping', v_existing.shipping, 'gift_fee', v_existing.gift_fee,
         'total', v_existing.total,
         'items_count', (select coalesce(sum(oi.quantity), 0) from public.order_items oi where oi.order_id = v_existing.id),
-        'claim_code', v_claim_code,
+        'claim_code', case when v_req.claimable and v_existing.profile_id is null
+                           then zz_private.claim_code_for(v_existing.id) end,
         'replayed', true);
     end if;
   end if;
@@ -499,94 +766,78 @@ begin
       using errcode = 'P0001';
   end if;
 
-  select * into s from public.zz_pricing_settings();
+  -- ---------- trava produtos em ordem de ID (evita deadlock) ----------
+  select count(distinct x->>'product_id') into v_distinct from jsonb_array_elements(v_parsed) x;
+  select count(*) into v_locked from (
+    select p.id from public.products p
+     where p.id in (select distinct (x->>'product_id')::uuid from jsonb_array_elements(v_parsed) x)
+       and p.status = 'ativo'
+     order by p.id
+     for update
+  ) l;
+  if v_locked <> v_distinct then
+    raise exception 'Produto indisponível' using errcode = 'P0001';
+  end if;
 
-  -- ---------- itens: variação, preço do banco e estoque ----------
-  for v_item in select value from jsonb_array_elements(p_items)
+  -- ---------- resolve variação, tamanho, cor e preço de cada linha ----------
+  for v_item in select value from jsonb_array_elements(v_parsed)
   loop
-    if jsonb_typeof(v_item) <> 'object' then
-      raise exception 'Item do carrinho inválido.' using errcode = 'P0001';
-    end if;
-    begin
-      v_pid := (v_item->>'product_id')::uuid;
-      v_vid := nullif(btrim(coalesce(v_item->>'variant_id', '')), '')::uuid;
-      v_qty := (v_item->>'quantity')::int;
-    exception when others then
-      raise exception 'Item do carrinho inválido.' using errcode = 'P0001';
-    end;
-    if v_pid is null then
-      raise exception 'Item do carrinho inválido.' using errcode = 'P0001';
-    end if;
-    if v_qty is null or v_qty < 1 or v_qty > 20 then
-      raise exception 'Quantidade inválida (máximo de 20 unidades por item).' using errcode = 'P0001';
-    end if;
-    v_size := nullif(left(btrim(coalesce(v_item->>'size', '')), 40), '');
-    v_color := nullif(left(btrim(coalesce(v_item->>'color', '')), 60), '');
+    v_pid := (v_item->>'product_id')::uuid;
+    v_vid := (v_item->>'variant_id')::uuid;
+    v_qty := (v_item->>'qty')::int;
+    v_size := v_item->>'size';
+    v_color := v_item->>'color';
+    v_color_match := case when lower(coalesce(v_color, '')) in ('', 'único', 'unico') then null else v_color end;
 
-    select * into v_product from public.products p
-     where p.id = v_pid and p.status = 'ativo'
-     for update;
-    if not found then
-      raise exception 'Produto indisponível' using errcode = 'P0001';
-    end if;
+    select * into v_product from public.products p where p.id = v_pid;
+    select array_agg(lower(btrim(x))) into v_colors
+      from unnest(string_to_array(coalesce(v_product.color, ''), ',')) x
+     where btrim(x) <> '';
 
     v_variant := null;
     if v_vid is not null then
-      select * into v_variant from public.product_variants v
-       where v.id = v_vid and v.product_id = v_pid
-       for update;
+      select * into v_variant from public.product_variants v where v.id = v_vid and v.product_id = v_pid;
       if not found then
         raise exception 'A variação escolhida de "%" não existe mais.', v_product.name using errcode = 'P0001';
       end if;
-      if v_size is not null and v_variant.size is not null
-         and lower(btrim(v_variant.size)) <> lower(v_size) then
-        raise exception 'A variação escolhida de "%" não confere.', v_product.name using errcode = 'P0001';
+      if v_size is not null and v_variant.size is not null and lower(btrim(v_variant.size)) <> lower(v_size) then
+        raise exception 'O tamanho escolhido de "%" não confere com a variação.', v_product.name using errcode = 'P0001';
       end if;
     elsif exists (select 1 from public.product_variants v where v.product_id = v_pid) then
-      -- Compatibilidade: carrinhos antigos sem variant_id (casamento por tamanho).
+      -- Carrinhos antigos sem variant_id: aceita só se houver exatamente uma opção.
       if v_size is null then
         raise exception 'Selecione o tamanho de "%".', v_product.name using errcode = 'P0001';
       end if;
-      select * into v_variant from public.product_variants v
+      select count(*), (array_agg(v.id))[1] into v_cnt, v_vid
+        from public.product_variants v
        where v.product_id = v_pid and lower(btrim(v.size)) = lower(v_size)
-         and (v_color is null or v.color is null or lower(btrim(v.color)) = lower(v_color))
-       order by (v.color is not null and lower(btrim(v.color)) = lower(coalesce(v_color, ''))) desc,
-                v.created_at
-       limit 1
-       for update;
-      if not found then
+         and (v_color_match is null or v.color is null or lower(btrim(v.color)) = lower(v_color_match));
+      if v_cnt = 0 then
         raise exception 'O tamanho % de "%" não está disponível.', v_size, v_product.name using errcode = 'P0001';
+      elsif v_cnt > 1 then
+        raise exception 'Selecione a cor de "%" (tamanho %).', v_product.name, v_size using errcode = 'P0001';
       end if;
+      select * into v_variant from public.product_variants v where v.id = v_vid;
     elsif v_size is not null and lower(v_size) not in ('único', 'unico', 'u') then
       raise exception 'O tamanho % não existe para "%".', v_size, v_product.name using errcode = 'P0001';
     end if;
 
-    -- Cor: da variação quando houver; senão precisa estar nas cores do produto.
+    -- Cor: precisa existir na variação ou no produto.
     if v_variant.id is not null and v_variant.color is not null then
-      if v_color is not null and lower(btrim(v_variant.color)) <> lower(v_color) then
-        raise exception 'A cor escolhida de "%" não confere.', v_product.name using errcode = 'P0001';
+      if v_color_match is not null and lower(btrim(v_variant.color)) <> lower(v_color_match) then
+        raise exception 'A cor escolhida de "%" não confere com a variação.', v_product.name using errcode = 'P0001';
+      end if;
+      if v_color_match is null and v_color is not null and v_colors is not null then
+        raise exception 'Selecione a cor de "%".', v_product.name using errcode = 'P0001';
       end if;
       v_color := v_variant.color;
-    elsif v_color is not null and lower(v_color) not in ('único', 'unico') then
-      select array_agg(lower(btrim(x))) into v_colors
-        from unnest(string_to_array(coalesce(v_product.color, ''), ',')) x
-       where btrim(x) <> '';
-      if v_colors is not null and not (lower(v_color) = any (v_colors)) then
+    elsif v_color_match is not null then
+      if v_colors is null or not (lower(v_color_match) = any (v_colors)) then
         raise exception 'A cor % não existe para "%".', v_color, v_product.name using errcode = 'P0001';
       end if;
+    elsif v_color is not null and v_colors is not null then
+      raise exception 'Selecione a cor de "%".', v_product.name using errcode = 'P0001';
     end if;
-
-    -- Estoque: mesma regra de antes (variação, se houver, e produto).
-    if v_variant.id is not null then
-      if coalesce(v_variant.stock, 0) < v_qty then
-        raise exception 'Estoque insuficiente para % (tam %)', v_product.name, v_variant.size using errcode = 'P0001';
-      end if;
-      update public.product_variants set stock = stock - v_qty where id = v_variant.id;
-    end if;
-    if coalesce(v_product.stock, 0) < v_qty then
-      raise exception 'Estoque insuficiente para %', v_product.name using errcode = 'P0001';
-    end if;
-    update public.products set stock = stock - v_qty where id = v_product.id;
 
     v_unit := coalesce(v_product.promo_price, v_product.price);
     if v_unit is null or v_unit < 0 then
@@ -595,7 +846,7 @@ begin
 
     v_subtotal := v_subtotal + v_unit * v_qty;
     v_items_count := v_items_count + v_qty;
-    v_lines := v_lines || jsonb_build_object(
+    v_lines := v_lines || jsonb_build_array(jsonb_build_object(
       'product_id', v_product.id,
       'variant_id', v_variant.id,
       'name', v_product.name,
@@ -604,19 +855,55 @@ begin
       'size', coalesce(v_variant.size, v_size),
       'color', v_color,
       'unit', v_unit,
-      'qty', v_qty);
+      'qty', v_qty));
   end loop;
 
-  -- ---------- taxas (configuração da loja) ----------
-  v_delivery_fee := case when p_delivery_method = 'scheduled' then s.scheduled_fee else 0 end;
-  v_gift_fee := case when v_gift then s.gift_fee else 0 end;
+  -- ---------- trava variações em ordem de ID ----------
+  perform 1 from public.product_variants v
+   where v.id in (select distinct (l->>'variant_id')::uuid from jsonb_array_elements(v_lines) l
+                   where l->>'variant_id' is not null)
+   order by v.id
+   for update;
+
+  -- ---------- limites e estoque sobre quantidades somadas ----------
+  for r in select (l->>'product_id')::uuid as pid, sum((l->>'qty')::int) as qty, min(l->>'name') as name
+             from jsonb_array_elements(v_lines) l group by 1 order by 1
+  loop
+    if r.qty > c_max_units_per_product then
+      raise exception 'Quantidade máxima de % unidades por produto ("%").', c_max_units_per_product, r.name using errcode = 'P0001';
+    end if;
+  end loop;
+
+  for r in select (l->>'variant_id')::uuid as vid, sum((l->>'qty')::int) as qty,
+                  min(l->>'name') as name, min(l->>'size') as size
+             from jsonb_array_elements(v_lines) l
+            where l->>'variant_id' is not null group by 1 order by 1
+  loop
+    update public.product_variants v set stock = v.stock - r.qty
+     where v.id = r.vid and coalesce(v.stock, 0) >= r.qty;
+    if not found then
+      raise exception 'Estoque insuficiente para % (tam %)', r.name, r.size using errcode = 'P0001';
+    end if;
+  end loop;
+
+  for r in select (l->>'product_id')::uuid as pid, sum((l->>'qty')::int) as qty, min(l->>'name') as name
+             from jsonb_array_elements(v_lines) l group by 1 order by 1
+  loop
+    update public.products p set stock = p.stock - r.qty
+     where p.id = r.pid and coalesce(p.stock, 0) >= r.qty;
+    if not found then
+      raise exception 'Estoque insuficiente para %', r.name using errcode = 'P0001';
+    end if;
+  end loop;
+
+  -- ---------- taxas ----------
+  v_delivery_fee := case when p_delivery_method = 'scheduled' then c_scheduled_fee else 0 end;
+  v_gift_fee := case when v_gift then c_gift_wrap_fee else 0 end;
 
   -- ---------- cupom: trava a linha e confere o limite ----------
-  if nullif(btrim(coalesce(p_coupon_code, '')), '') is not null then
-    perform 1 from public.coupons x
-     where upper(x.code) = upper(btrim(p_coupon_code))
-     for update;
-    select * into c from public.zz_eval_coupon(p_coupon_code, v_subtotal);
+  if v_coupon_in is not null then
+    perform 1 from public.coupons x where upper(x.code) = v_coupon_in for update;
+    select * into c from zz_private.eval_coupon(v_coupon_in, v_subtotal);
     if not c.ok then
       raise exception '%', c.message using errcode = 'P0001';
     end if;
@@ -625,36 +912,30 @@ begin
     if not found then
       raise exception 'Este cupom atingiu o limite de usos.' using errcode = 'P0001';
     end if;
-    v_coupon_id := c.coupon_id;
     v_coupon_code := c.coupon_code;
     v_coupon_disc := c.discount;
   end if;
 
-  -- ---------- totais (mesma fórmula da versão anterior) ----------
+  -- ---------- totais: Pix (taxa vigente) aplicado uma única vez ----------
   v_base_total := v_subtotal - v_coupon_disc + v_delivery_fee + v_gift_fee;
-  if v_pix then
-    v_pix_disc := round(v_base_total * s.pix_rate, 2);
+  if p_payment_method = 'pix' then
+    v_pix_disc := round(v_base_total * c_pix_discount_rate, 2);
   end if;
   v_total := greatest(v_base_total - v_pix_disc, 0);
   v_discount := v_coupon_disc + v_pix_disc;
 
-  if v_uid is null then
-    v_claim_code := public.zz_new_claim_code();
-  end if;
-
   v_order_number := 'ZZ-' || nextval('public.order_number_seq')::text;
 
   insert into public.orders (
-    order_number, status, payment_status, payment_method, delivery_method,
+    order_number, status, payment_status, payment_method, delivery_method, origin,
     customer_name, customer_email, customer_phone, shipping_address,
     subtotal, shipping, discount, coupon_code, gift_wrap, gift_fee, total,
-    notes, profile_id, idempotency_key, claim_code_hash
+    notes, profile_id
   ) values (
-    v_order_number, 'pending', 'pending', p_payment_method, p_delivery_method,
+    v_order_number, 'pending', 'pending', p_payment_method, p_delivery_method, 'site',
     v_name, v_email, v_phone_raw, v_address,
     v_subtotal, v_delivery_fee, v_discount, v_coupon_code, v_gift, v_gift_fee, v_total,
-    v_notes, v_uid, p_idempotency_key,
-    case when v_claim_code is null then null else public.zz_claim_hash(v_claim_code) end
+    v_notes, v_uid
   ) returning id into v_order_id;
 
   insert into public.order_items (
@@ -672,12 +953,15 @@ begin
          (l->>'qty')::int
     from jsonb_array_elements(v_lines) l;
 
+  insert into zz_private.order_requests (order_id, idempotency_key, request_fingerprint, requester_id, claimable)
+  values (v_order_id, p_idempotency_key, v_fp, v_uid, v_uid is null);
+
   return jsonb_build_object(
     'id', v_order_id, 'order_number', v_order_number,
     'subtotal', v_subtotal, 'discount', v_discount,
     'shipping', v_delivery_fee, 'gift_fee', v_gift_fee,
     'total', v_total, 'items_count', v_items_count,
-    'claim_code', v_claim_code,
+    'claim_code', case when v_uid is null then zz_private.claim_code_for(v_order_id) end,
     'replayed', false);
 end;
 $$;
@@ -686,22 +970,23 @@ revoke all on function public.create_order(jsonb, jsonb, jsonb, text, text, bool
 grant execute on function public.create_order(jsonb, jsonb, jsonb, text, text, boolean, text, uuid, text, uuid) to anon, authenticated;
 
 -- -----------------------------------------------------------------------------
--- 5. Histórico: só pelo ID do usuário; pedidos sem cadastro com código
+-- 8. Funções antigas: busca por e-mail e incremento de cupom ficam sem acesso
+--    público (mantidas para o rollback).
 -- -----------------------------------------------------------------------------
--- Busca por e-mail desligada (não é prova de propriedade). Função mantida
--- (sem permissão) para facilitar o rollback.
-revoke execute on function public.get_orders_by_email(text) from public, anon, authenticated;
+do $$
+declare r record;
+begin
+  for r in select p.oid::regprocedure as sig from pg_proc p
+           join pg_namespace n on n.oid = p.pronamespace
+           where n.nspname = 'public' and p.proname in ('get_orders_by_email', 'increment_coupon_usage')
+  loop
+    execute format('revoke all on function %s from public, anon, authenticated', r.sig);
+  end loop;
+end $$;
 
-create table if not exists public.zz_order_claim_attempts (
-  id bigserial primary key,
-  user_id uuid not null,
-  created_at timestamptz not null default now()
-);
-alter table public.zz_order_claim_attempts enable row level security;
-revoke all on public.zz_order_claim_attempts from public, anon, authenticated;
-create index if not exists zz_order_claim_attempts_user_idx
-  on public.zz_order_claim_attempts (user_id, created_at);
-
+-- -----------------------------------------------------------------------------
+-- 9. Vínculo de pedidos sem cadastro
+-- -----------------------------------------------------------------------------
 create or replace function public.claim_guest_order(p_order_number text, p_claim_code text)
 returns jsonb
 language plpgsql
@@ -711,6 +996,8 @@ set search_path = ''
 as $$
 declare
   v_uid uuid := auth.uid();
+  v_ref text := left(regexp_replace(upper(btrim(coalesce(p_order_number, ''))), '^#', ''), 40);
+  v_code text := zz_private.normalize_claim_code(p_claim_code);
   v_fails int;
   v_order record;
 begin
@@ -718,28 +1005,42 @@ begin
     return jsonb_build_object('ok', false, 'message', 'Entre na sua conta para vincular o pedido.');
   end if;
 
-  perform pg_advisory_xact_lock(hashtextextended('zz_claim:' || v_uid::text, 0));
-  select count(*) into v_fails from public.zz_order_claim_attempts a
+  -- Limpeza: tentativas com mais de 7 dias não servem para nenhum limite.
+  delete from zz_private.order_claim_attempts a where a.created_at < now() - interval '7 days';
+
+  -- Ordem fixa (usuário, depois pedido): sem ciclo de espera.
+  perform pg_advisory_xact_lock(hashtextextended('zz_claim_user:' || v_uid::text, 0));
+  perform pg_advisory_xact_lock(hashtextextended('zz_claim_order:' || v_ref, 0));
+
+  select count(*) into v_fails from zz_private.order_claim_attempts a
    where a.user_id = v_uid and a.created_at > now() - interval '1 hour';
   if v_fails >= 10 then
     return jsonb_build_object('ok', false, 'message', 'Muitas tentativas. Tente novamente em 1 hora.');
   end if;
+  select count(*) into v_fails from zz_private.order_claim_attempts a
+   where a.order_ref = v_ref and a.created_at > now() - interval '24 hours';
+  if v_fails >= 20 then
+    return jsonb_build_object('ok', false, 'message', 'Este pedido recebeu muitas tentativas. Fale conosco pelo WhatsApp.');
+  end if;
 
   select o.id, o.order_number into v_order
     from public.orders o
-   where upper(o.order_number) = upper(btrim(coalesce(p_order_number, '')))
+    join zz_private.order_requests q on q.order_id = o.id
+   where upper(o.order_number) = v_ref
      and o.profile_id is null
-     and o.claim_code_hash is not null
-     and o.claim_code_hash = public.zz_claim_hash(p_claim_code)
-   for update;
+     and q.claimable
+     and length(v_code) = 16
+     and v_code = zz_private.normalize_claim_code(zz_private.claim_code_for(o.id))
+   for update of o, q;
 
   if not found then
     -- Retorna (não lança) para que a tentativa falha fique registrada.
-    insert into public.zz_order_claim_attempts (user_id) values (v_uid);
+    insert into zz_private.order_claim_attempts (user_id, order_ref) values (v_uid, v_ref);
     return jsonb_build_object('ok', false, 'message', 'Número do pedido ou código de vinculação incorreto.');
   end if;
 
-  update public.orders set profile_id = v_uid, claim_code_hash = null where id = v_order.id;
+  update public.orders set profile_id = v_uid where id = v_order.id;
+  update zz_private.order_requests set claimable = false, claimed_at = now() where order_id = v_order.id;
   return jsonb_build_object('ok', true, 'order_number', v_order.order_number,
                             'message', 'Pedido vinculado à sua conta.');
 end;
@@ -747,7 +1048,47 @@ $$;
 revoke all on function public.claim_guest_order(text, text) from public, anon;
 grant execute on function public.claim_guest_order(text, text) to authenticated;
 
--- zz_normalize_phone fica executável: é pura (sem leitura de dados) e é usada
--- no índice orders_pending_phone_idx, avaliado também em inserts do painel.
+revoke all on all functions in schema zz_private from public, anon, authenticated;
+
+-- -----------------------------------------------------------------------------
+-- 10. Registro do que foi criado (o rollback desfaz na ordem inversa)
+-- -----------------------------------------------------------------------------
+select zz_backup.record_created_function(zz_backup.open_run('002'), s)
+  from unnest(array[
+    'public.zz_normalize_phone(text)',
+    'zz_private.normalize_claim_code(text)',
+    'zz_private.claim_code_for(uuid)',
+    'public.is_owner()',
+    'zz_private.guard_admin_profiles()',
+    'zz_private.eval_coupon(text, numeric)',
+    'public.validate_coupon(text, numeric)',
+    'public.create_order(jsonb, jsonb, jsonb, text, text, boolean, text, uuid, text, uuid)',
+    'public.claim_guest_order(text, text)'
+  ]) with ordinality as t(s, n) order by n;
+
+select zz_backup.record_created(zz_backup.open_run('002'), 'trigger zz_guard_admin_profiles',
+  'drop trigger if exists zz_guard_admin_profiles on public.admin_profiles');
+select zz_backup.record_created(zz_backup.open_run('002'), 'index public.orders_pending_phone_idx',
+  'drop index if exists public.orders_pending_phone_idx');
+
+select zz_backup.record_created(zz_backup.open_run('002'), format('public.%s.%s', t, p),
+  format('drop policy if exists %I on public.%I', p, t))
+  from (values
+    ('admin_profiles', 'zz_admin_profiles_select', 1),
+    ('admin_profiles', 'zz_admin_profiles_insert_owner', 2),
+    ('admin_profiles', 'zz_admin_profiles_update_self', 3),
+    ('admin_profiles', 'zz_admin_profiles_update_owner', 4),
+    ('admin_profiles', 'zz_admin_profiles_delete_owner', 5),
+    ('orders', 'zz_orders_select_admin', 6),
+    ('orders', 'zz_orders_select_own', 7),
+    ('orders', 'zz_orders_insert_admin', 8),
+    ('orders', 'zz_orders_update_admin', 9),
+    ('orders', 'zz_orders_delete_admin', 10),
+    ('order_items', 'zz_order_items_select_admin', 11),
+    ('order_items', 'zz_order_items_select_own', 12),
+    ('order_items', 'zz_order_items_insert_admin', 13),
+    ('order_items', 'zz_order_items_update_admin', 14),
+    ('order_items', 'zz_order_items_delete_admin', 15)
+  ) v(t, p, n) order by n;
 
 commit;

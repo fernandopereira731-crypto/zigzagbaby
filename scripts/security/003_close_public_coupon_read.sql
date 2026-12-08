@@ -1,46 +1,69 @@
 -- =============================================================================
--- Zig Zag Baby - 003 Fecha a leitura pública da tabela coupons (FASE B)
+-- Zig Zag Baby - 003 Fecha o acesso direto à tabela coupons
 -- -----------------------------------------------------------------------------
 -- NÃO EXECUTAR EM PRODUÇÃO SEM AUTORIZAÇÃO EXPRESSA.
--- Rodar SOMENTE depois de 002 aplicada E do novo frontend publicado
--- (o frontend antigo lê a tabela coupons direto; o novo usa validate_coupon).
--- Reversão: 002_rollback.sql (desfaz 003 e 002 juntas).
+--
+-- Pré-requisitos: 002 aplicada E frontend novo publicado (o checkout novo
+-- valida cupons só pela RPC validate_coupon; o antigo lia a tabela).
+-- Reversão: 003_rollback.sql (sempre ANTES de reverter o frontend).
+--
+-- Efeito:
+--   * remove TODAS as políticas de public.coupons (inclusive FOR ALL), com
+--     backup de cada uma;
+--   * cria políticas apenas para administradores ativos (painel de cupons);
+--   * visitantes e clientes não listam, inserem, editam nem excluem cupons;
+--   * a validação individual pelo checkout continua via validate_coupon
+--     (SECURITY DEFINER, um código por vez).
+-- Não altera nenhum cupom nem used_count. Transação única.
 -- =============================================================================
 
 begin;
 
+lock table zz_backup.migration_runs in exclusive mode;
+
 do $$
 begin
-  if not exists (select 1 from zz_backup.security_hardening) then
-    raise exception 'Aplique a 002 antes da 003.';
+  if zz_backup.open_run('002') is null then
+    raise exception 'A migração 002 precisa estar aplicada antes da 003.';
   end if;
-  if exists (select 1 from zz_backup.security_hardening where kind = 'policy' and name like 'public.coupons.%') then
-    raise exception 'Migração 003 já aplicada.';
+  if zz_backup.open_run('002') is not null
+     and (select emergency_checkout_at from zz_backup.migration_runs where id = zz_backup.open_run('002')) is not null then
+    raise exception 'A 002 está em recuperação emergencial (checkout antigo). Não aplique a 003 neste estado.';
+  end if;
+  if zz_backup.open_run('003') is not null then
+    raise exception 'A migração 003 já está aplicada (zz_backup.migration_runs). Para reaplicar, execute antes o 003_rollback.sql.';
+  end if;
+  if not (select c.relrowsecurity from pg_class c where c.oid = 'public.coupons'::regclass) then
+    raise exception 'RLS desativada em public.coupons. Revise antes de aplicar.';
+  end if;
+  if to_regprocedure('public.validate_coupon(text, numeric)') is null
+     or not has_function_privilege('anon', 'public.validate_coupon(text, numeric)', 'execute')
+     or not has_function_privilege('authenticated', 'public.validate_coupon(text, numeric)', 'execute') then
+    raise exception 'public.validate_coupon(text, numeric) ausente ou sem permissão para anon/authenticated.';
   end if;
 end $$;
 
-insert into zz_backup.security_hardening (kind, name, ddl)
-select 'policy', format('%I.%I.%I', schemaname, tablename, policyname),
-       format('create policy %I on %I.%I as %s for %s to %s%s%s;',
-              policyname, schemaname, tablename, permissive, cmd,
-              array_to_string(roles, ', '),
-              case when qual is not null then ' using (' || qual || ')' else '' end,
-              case when with_check is not null then ' with check (' || with_check || ')' else '' end)
-from pg_policies
-where schemaname = 'public' and tablename = 'coupons' and cmd = 'SELECT';
+insert into zz_backup.migration_runs (migration) values ('003');
 
-do $$
-declare r record;
-begin
-  for r in select policyname from pg_policies
-           where schemaname = 'public' and tablename = 'coupons' and cmd = 'SELECT'
-  loop
-    execute format('drop policy %I on public.coupons', r.policyname);
-  end loop;
-end $$;
+select zz_backup.capture_policies(zz_backup.open_run('003'), 'public', 'coupons');
+select zz_backup.drop_policies('public', 'coupons');
 
--- Painel continua listando e editando cupons.
-create policy coupons_select_admin on public.coupons
+create policy zz_coupons_admin_select on public.coupons
   for select to authenticated using (public.is_admin());
+create policy zz_coupons_admin_insert on public.coupons
+  for insert to authenticated with check (public.is_admin());
+create policy zz_coupons_admin_update on public.coupons
+  for update to authenticated using (public.is_admin()) with check (public.is_admin());
+create policy zz_coupons_admin_delete on public.coupons
+  for delete to authenticated using (public.is_admin());
+
+select zz_backup.record_created(zz_backup.open_run('003'), format('public.coupons.%s', p),
+  format('drop policy if exists %I on public.coupons', p))
+  from (values
+    ('zz_coupons_admin_select', 1),
+    ('zz_coupons_admin_insert', 2),
+    ('zz_coupons_admin_update', 3),
+    ('zz_coupons_admin_delete', 4)
+  ) v(p, n) order by n;
 
 commit;
