@@ -18,6 +18,9 @@ import { Panel, Field, TextInput, MoneyInput, PrimaryButton } from '../ui'
 import {
   getStoreSettings,
   saveStoreSettings,
+  getCheckoutEnabled,
+  isCurrentUserOwner,
+  setCheckoutEnabled,
   EMPTY_STORE_SETTINGS,
   type StoreSettings,
 } from '../store-settings-service'
@@ -99,6 +102,8 @@ export function SettingsSection() {
 
   return (
     <div className="space-y-5">
+      <CheckoutMaintenancePanel />
+
       {/* Tabs */}
       <div className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 lg:mx-0 lg:flex-wrap lg:px-0">
         {tabs.map((t) => {
@@ -342,6 +347,98 @@ export function SettingsSection() {
         </div>
       </form>
     </div>
+  )
+}
+
+function CheckoutMaintenancePanel() {
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [owner, setOwner] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+
+  useEffect(() => {
+    let active = true
+    Promise.all([getCheckoutEnabled(), isCurrentUserOwner()]).then(
+      ([on, isOwner]) => {
+        if (!active) return
+        setEnabled(on)
+        setOwner(isOwner)
+      },
+    )
+    return () => {
+      active = false
+    }
+  }, [])
+
+  async function toggle() {
+    if (enabled === null || !owner || busy) return
+    const next = !enabled
+    if (
+      !next &&
+      !window.confirm(
+        'Desativar o checkout do site? Os clientes verão um aviso e poderão pedir pelo WhatsApp.',
+      )
+    )
+      return
+    setBusy(true)
+    setMessage(null)
+    try {
+      setEnabled(await setCheckoutEnabled(next))
+    } catch (err) {
+      setMessage(
+        err instanceof Error ? err.message : 'Não foi possível alterar.',
+      )
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (enabled === null) return null
+
+  return (
+    <Panel className="flex flex-col gap-3 p-5">
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex flex-col gap-1">
+          <h3 className="text-sm font-bold text-foreground">
+            Checkout do site
+          </h3>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {enabled
+              ? 'Ativo: clientes podem finalizar pedidos pelo site.'
+              : 'Em manutenção: o site mostra um aviso e direciona para o WhatsApp. Vendas manuais e caixa continuam funcionando.'}
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          aria-label="Checkout do site ativo"
+          disabled={!owner || busy}
+          onClick={toggle}
+          className={cn(
+            'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-60',
+            enabled ? 'bg-primary' : 'bg-muted-foreground/40',
+          )}
+        >
+          <span
+            className={cn(
+              'inline-block h-5 w-5 rounded-full bg-background shadow transition-transform',
+              enabled ? 'translate-x-5' : 'translate-x-0.5',
+            )}
+          />
+        </button>
+      </div>
+      {!owner && (
+        <p className="text-xs text-muted-foreground">
+          Somente o proprietário pode alterar esta configuração.
+        </p>
+      )}
+      {message && (
+        <p role="alert" className="text-xs font-medium text-destructive">
+          {message}
+        </p>
+      )}
+    </Panel>
   )
 }
 

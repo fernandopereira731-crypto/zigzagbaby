@@ -76,6 +76,36 @@ export async function getStoreSettings(): Promise<StoreSettings> {
   return mapRow(data)
 }
 
+/** Estado da chave de manutenção. Sem a coluna (002 não aplicada) = ligado. */
+export async function getCheckoutEnabled(): Promise<boolean> {
+  const supabase = client()
+  const { data, error } = await supabase
+    .from('store_settings')
+    .select('checkout_enabled')
+    .eq('id', true)
+    .maybeSingle()
+  if (error || !data) return true
+  return data.checkout_enabled !== false
+}
+
+/** Indica se o usuário logado é proprietário (checado no banco). */
+export async function isCurrentUserOwner(): Promise<boolean> {
+  const supabase = client()
+  const { data, error } = await supabase.rpc('is_owner')
+  if (error) return false
+  return data === true
+}
+
+/** Liga/desliga o checkout do site. O banco recusa quem não é proprietário. */
+export async function setCheckoutEnabled(enabled: boolean): Promise<boolean> {
+  const supabase = client()
+  const { data, error } = await supabase.rpc('set_checkout_enabled', {
+    p_enabled: enabled,
+  })
+  if (error) throw new Error(error.message)
+  return data === true
+}
+
 /** Salva a configuração da loja (upsert na linha única). Somente admin. */
 export async function saveStoreSettings(
   input: StoreSettings,

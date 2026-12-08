@@ -80,6 +80,9 @@ begin
 end $$;
 
 -- 4. Chave de manutenção criada pelo 002.
+drop trigger if exists zz_guard_checkout_switch on public.store_settings;
+drop function if exists zz_private.guard_checkout_switch();
+drop function if exists public.set_checkout_enabled(boolean);
 alter table public.store_settings drop column if exists checkout_enabled;
 
 commit;

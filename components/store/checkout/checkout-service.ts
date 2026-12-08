@@ -2,6 +2,20 @@
 
 import { createClient } from '@/lib/supabase/client'
 
+/** Chave de manutenção do checkout. Na dúvida (erro, sem coluna), ligado. */
+export async function fetchCheckoutEnabled(): Promise<boolean> {
+  const supabase = createClient()
+  const { data, error } = await supabase
+    .from('store_settings')
+    .select('checkout_enabled')
+    .eq('id', true)
+    .maybeSingle()
+  if (error || !data) return true
+  return data.checkout_enabled !== false
+}
+
+export const CHECKOUT_MAINTENANCE_MESSAGE = 'manutenção'
+
 export type CheckoutCustomer = {
   name: string
   email: string

@@ -263,7 +263,8 @@ insert into zz_backup.migration_runs (migration) values ('002');
 -- -----------------------------------------------------------------------------
 select zz_backup.capture_functions(zz_backup.open_run('002'), 'public',
   array['create_order', 'get_orders_by_email', 'increment_coupon_usage',
-        'is_owner', 'validate_coupon', 'claim_guest_order']);
+        'is_owner', 'validate_coupon', 'claim_guest_order', 'admin_create_order',
+        'set_checkout_enabled']);
 select zz_backup.capture_policies(zz_backup.open_run('002'), 'public', t)
   from unnest(array['admin_profiles', 'orders', 'order_items']) t;
 
@@ -565,6 +566,57 @@ grant execute on function public.validate_coupon(text, numeric) to anon, authent
 -- -----------------------------------------------------------------------------
 alter table public.store_settings
   add column if not exists checkout_enabled boolean not null default true;
+
+-- Só o proprietário liga/desliga a chave. A RLS de store_settings libera a
+-- escrita para qualquer admin, então a regra fica num gatilho que vale também
+-- para chamadas diretas à API (PostgREST). Conexões de serviço (postgres,
+-- service_role) continuam podendo alterar, para recuperação.
+create or replace function zz_private.guard_checkout_switch()
+returns trigger
+language plpgsql
+security invoker
+set search_path = public
+as $$
+begin
+  if current_user in ('anon', 'authenticated')
+     and (case when tg_op = 'INSERT' then new.checkout_enabled is distinct from true
+               else new.checkout_enabled is distinct from old.checkout_enabled end)
+     and not public.is_owner() then
+    raise exception 'Somente o proprietário pode ligar ou desligar o checkout.'
+      using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists zz_guard_checkout_switch on public.store_settings;
+create trigger zz_guard_checkout_switch
+  before insert or update on public.store_settings
+  for each row execute function zz_private.guard_checkout_switch();
+
+create or replace function public.set_checkout_enabled(p_enabled boolean)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if p_enabled is null then
+    raise exception 'Valor inválido.' using errcode = 'P0001';
+  end if;
+  if not public.is_owner() then
+    raise exception 'Somente o proprietário pode ligar ou desligar o checkout.'
+      using errcode = '42501';
+  end if;
+  insert into public.store_settings (id, checkout_enabled, updated_at)
+  values (true, p_enabled, now())
+  on conflict (id) do update
+    set checkout_enabled = excluded.checkout_enabled, updated_at = now();
+  return p_enabled;
+end;
+$$;
+revoke all on function public.set_checkout_enabled(boolean) from public, anon;
+grant execute on function public.set_checkout_enabled(boolean) to authenticated;
 
 -- -----------------------------------------------------------------------------
 -- 7. Nova create_order
@@ -987,6 +1039,198 @@ revoke all on function public.create_order(jsonb, jsonb, jsonb, text, text, bool
 grant execute on function public.create_order(jsonb, jsonb, jsonb, text, text, boolean, text, uuid, text, uuid) to anon, authenticated;
 
 -- -----------------------------------------------------------------------------
+-- 7b. admin_create_order (pedido manual pelo painel)
+-- Mesma assinatura e mesmo retorno da versão atual. Mudanças:
+--   * trava produtos e depois variações, sempre em ordem de ID (a mesma ordem
+--     da create_order), evitando deadlock entre painel e site;
+--   * soma linhas repetidas do mesmo item antes de conferir o estoque;
+--   * confere que a variação pertence ao produto informado;
+--   * produto com tamanhos exige a variação (só a variação conta no estoque);
+--   * valida quantidade, preço, desconto e frete.
+-- O preço unitário continua vindo do painel (negociação manual) e a chave de
+-- manutenção do checkout NÃO se aplica aqui.
+-- -----------------------------------------------------------------------------
+create or replace function public.admin_create_order(
+  p_profile_id uuid,
+  p_customer_name text,
+  p_customer_phone text,
+  p_customer_email text,
+  p_items jsonb,
+  p_discount numeric default 0,
+  p_shipping numeric default 0,
+  p_payment_method text default null,
+  p_notes text default null,
+  p_origin text default 'whatsapp',
+  p_coupon_code text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order_id uuid := gen_random_uuid();
+  v_order_number text;
+  v_lines jsonb := '[]'::jsonb;
+  v_item jsonb;
+  v_product_id uuid;
+  v_variant_id uuid;
+  v_variant_product uuid;
+  v_qty integer;
+  v_price numeric;
+  v_subtotal numeric := 0;
+  v_total numeric;
+  v_discount numeric := coalesce(p_discount, 0);
+  v_shipping numeric := coalesce(p_shipping, 0);
+  r record;
+begin
+  if not public.is_admin() then
+    raise exception 'Acesso restrito a administradores' using errcode = '42501';
+  end if;
+
+  if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
+    raise exception 'Adicione ao menos um produto ao pedido' using errcode = 'P0001';
+  end if;
+  if jsonb_array_length(p_items) > 100 then
+    raise exception 'Pedido com itens demais.' using errcode = 'P0001';
+  end if;
+  if v_discount < 0 or v_shipping < 0 then
+    raise exception 'Desconto e frete não podem ser negativos.' using errcode = 'P0001';
+  end if;
+
+  -- ---------- leitura e validação dos itens (sem travar nada ainda) ----------
+  for v_item in select * from jsonb_array_elements(p_items)
+  loop
+    if jsonb_typeof(v_item) <> 'object' then
+      raise exception 'Item inválido.' using errcode = 'P0001';
+    end if;
+    begin
+      v_product_id := nullif(v_item->>'product_id', '')::uuid;
+      v_variant_id := nullif(v_item->>'variant_id', '')::uuid;
+      v_qty := coalesce((v_item->>'quantity')::integer, 0);
+      v_price := coalesce((v_item->>'unit_price')::numeric, 0);
+    exception when others then
+      raise exception 'Item inválido: %', coalesce(v_item->>'product_name', '?') using errcode = 'P0001';
+    end;
+    if v_qty <= 0 or v_qty > 999 then
+      raise exception 'Quantidade inválida para o item %', v_item->>'product_name' using errcode = 'P0001';
+    end if;
+    if v_price < 0 then
+      raise exception 'Preço inválido para o item %', v_item->>'product_name' using errcode = 'P0001';
+    end if;
+
+    if v_variant_id is not null then
+      select v.product_id into v_variant_product from public.product_variants v where v.id = v_variant_id;
+      if v_variant_product is null then
+        raise exception 'Variação não encontrada para %', v_item->>'product_name' using errcode = 'P0001';
+      end if;
+      if v_product_id is null then
+        v_product_id := v_variant_product;
+      elsif v_product_id <> v_variant_product then
+        raise exception 'A variação não pertence ao produto %', v_item->>'product_name' using errcode = 'P0001';
+      end if;
+    end if;
+
+    v_lines := v_lines || jsonb_build_array(jsonb_build_object(
+      'product_id', v_product_id, 'variant_id', v_variant_id,
+      'qty', v_qty, 'unit', v_price,
+      'name', v_item->>'product_name',
+      'color', nullif(v_item->>'color', ''),
+      'size', nullif(v_item->>'size', ''),
+      'image_path', nullif(v_item->>'image_path', '')));
+    v_subtotal := v_subtotal + v_price * v_qty;
+  end loop;
+
+  -- ---------- trava produtos em ordem de ID ----------
+  perform 1 from public.products p
+   where p.id in (select (l->>'product_id')::uuid from jsonb_array_elements(v_lines) l
+                   where l->>'product_id' is not null)
+   order by p.id
+   for update;
+
+  -- ---------- trava variações em ordem de ID ----------
+  perform 1 from public.product_variants v
+   where v.id in (select (l->>'variant_id')::uuid from jsonb_array_elements(v_lines) l
+                   where l->>'variant_id' is not null)
+   order by v.id
+   for update;
+
+  -- ---------- estoque sobre quantidades somadas ----------
+  for r in select (l->>'variant_id')::uuid as id, sum((l->>'qty')::int) as qty, min(l->>'name') as name
+             from jsonb_array_elements(v_lines) l
+            where l->>'variant_id' is not null group by 1 order by 1
+  loop
+    if (select v.stock from public.product_variants v where v.id = r.id) < r.qty then
+      raise exception 'Estoque insuficiente para % (disponível: %)', r.name,
+        (select v.stock from public.product_variants v where v.id = r.id) using errcode = 'P0001';
+    end if;
+  end loop;
+
+  for r in select (l->>'product_id')::uuid as id, sum((l->>'qty')::int) as qty, min(l->>'name') as name
+             from jsonb_array_elements(v_lines) l
+            where l->>'variant_id' is null and l->>'product_id' is not null group by 1 order by 1
+  loop
+    if not exists (select 1 from public.products p where p.id = r.id) then
+      raise exception 'Produto não encontrado: %', r.name using errcode = 'P0001';
+    end if;
+    if exists (select 1 from public.product_variants v where v.product_id = r.id) then
+      raise exception 'Selecione o tamanho de %', r.name using errcode = 'P0001';
+    end if;
+    if (select p.stock from public.products p where p.id = r.id) < r.qty then
+      raise exception 'Estoque insuficiente para % (disponível: %)', r.name,
+        (select p.stock from public.products p where p.id = r.id) using errcode = 'P0001';
+    end if;
+  end loop;
+
+  v_total := greatest(v_subtotal - v_discount + v_shipping, 0);
+
+  loop
+    v_order_number := 'M' || to_char(now(), 'YYMMDDHH24MISS')
+                      || lpad((floor(random() * 10000))::int::text, 4, '0');
+    exit when not exists (select 1 from public.orders o where o.order_number = v_order_number);
+  end loop;
+
+  insert into public.orders (
+    id, profile_id, order_number, status, payment_method, payment_status,
+    subtotal, discount, shipping, total, coupon_code,
+    customer_name, customer_email, customer_phone, notes, origin
+  ) values (
+    v_order_id, p_profile_id, v_order_number, 'pending', p_payment_method, 'pending',
+    v_subtotal, v_discount, v_shipping, v_total, p_coupon_code,
+    p_customer_name, nullif(trim(coalesce(p_customer_email, '')), ''), p_customer_phone,
+    nullif(trim(coalesce(p_notes, '')), ''), coalesce(nullif(trim(coalesce(p_origin, '')), ''), 'whatsapp')
+  );
+
+  insert into public.order_items (
+    id, order_id, product_id, variant_id, product_name, color, size, unit_price, quantity, image_path
+  )
+  select gen_random_uuid(), v_order_id,
+         nullif(l->>'product_id', '')::uuid, nullif(l->>'variant_id', '')::uuid,
+         l->>'name', l->>'color', l->>'size', (l->>'unit')::numeric, (l->>'qty')::int, l->>'image_path'
+    from jsonb_array_elements(v_lines) l;
+
+  update public.product_variants v
+     set stock = v.stock - s.qty, updated_at = now()
+    from (select (l->>'variant_id')::uuid as id, sum((l->>'qty')::int) as qty
+            from jsonb_array_elements(v_lines) l
+           where l->>'variant_id' is not null group by 1) s
+   where v.id = s.id;
+
+  update public.products p
+     set stock = p.stock - s.qty, updated_at = now()
+    from (select (l->>'product_id')::uuid as id, sum((l->>'qty')::int) as qty
+            from jsonb_array_elements(v_lines) l
+           where l->>'variant_id' is null and l->>'product_id' is not null group by 1) s
+   where p.id = s.id;
+
+  return jsonb_build_object('id', v_order_id, 'order_number', v_order_number, 'total', v_total);
+end;
+$$;
+
+revoke all on function public.admin_create_order(uuid, text, text, text, jsonb, numeric, numeric, text, text, text, text) from public, anon;
+grant execute on function public.admin_create_order(uuid, text, text, text, jsonb, numeric, numeric, text, text, text, text) to authenticated;
+
+-- -----------------------------------------------------------------------------
 -- 8. Funções antigas: busca por e-mail e incremento de cupom ficam sem acesso
 --    público (mantidas para o rollback).
 -- -----------------------------------------------------------------------------
@@ -1080,8 +1324,13 @@ select zz_backup.record_created_function(zz_backup.open_run('002'), s)
     'zz_private.eval_coupon(text, numeric)',
     'public.validate_coupon(text, numeric)',
     'public.create_order(jsonb, jsonb, jsonb, text, text, boolean, text, uuid, text, uuid)',
-    'public.claim_guest_order(text, text)'
+    'public.claim_guest_order(text, text)',
+    'zz_private.guard_checkout_switch()',
+    'public.set_checkout_enabled(boolean)'
   ]) with ordinality as t(s, n) order by n;
+
+select zz_backup.record_created(zz_backup.open_run('002'), 'trigger zz_guard_checkout_switch',
+  'drop trigger if exists zz_guard_checkout_switch on public.store_settings');
 
 select zz_backup.record_created(zz_backup.open_run('002'), 'trigger zz_guard_admin_profiles',
   'drop trigger if exists zz_guard_admin_profiles on public.admin_profiles');

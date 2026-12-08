@@ -735,6 +735,62 @@ where current_setting('zz.has_003') = 'yes';
 reset role;
 
 -- =============================================================================
+-- I. Chave de manutenção do checkout (store_settings.checkout_enabled)
+-- =============================================================================
+select zz_test.login('00000000-0000-4000-a000-000000000003');
+set local role authenticated;
+select zz_test.expect_error('I1 funcionário não desliga o checkout pela RPC',
+  $q$select public.set_checkout_enabled(false)$q$, '42501', '%proprietário%');
+do $$
+begin
+  begin
+    insert into public.store_settings (id, checkout_enabled) values (true, false)
+      on conflict (id) do update set checkout_enabled = false;
+  exception when others then null;
+  end;
+end $$;
+reset role;
+select zz_test.check('I2 funcionário não desliga o checkout por escrita direta',
+  not exists (select 1 from public.store_settings where checkout_enabled = false));
+
+select zz_test.logout();
+set local role anon;
+select zz_test.expect_error('I3 anônimo não executa set_checkout_enabled',
+  $q$select public.set_checkout_enabled(false)$q$, '42501', '%');
+reset role;
+
+select zz_test.login('00000000-0000-4000-a000-000000000001');
+set local role authenticated;
+select zz_test.check('I4 proprietário desliga o checkout',
+  public.set_checkout_enabled(false) = false);
+reset role;
+
+select zz_test.logout();
+set local role anon;
+select zz_test.expect_error('I5 checkout desligado recusa pedido do site',
+  $q$select zz_test.co('38999000901', jsonb_build_array(
+       zz_test.item('00000000-0000-4000-b000-000000000001', 1, 'Único', 'Azul')))$q$,
+  'P0001', '%manutenção%');
+reset role;
+
+select zz_test.check('I6 pedido manual do painel não depende da chave',
+  pg_get_functiondef('public.admin_create_order(uuid, text, text, text, jsonb, numeric, numeric, text, text, text, text)'::regprocedure)
+    not ilike '%checkout_enabled%');
+
+select zz_test.login('00000000-0000-4000-a000-000000000001');
+set local role authenticated;
+select zz_test.check('I7 proprietário religa o checkout',
+  public.set_checkout_enabled(true) = true);
+reset role;
+
+select zz_test.logout();
+set local role anon;
+select zz_test.put('i8', zz_test.try_json('I8 checkout religado aceita pedido do site',
+  $q$select zz_test.co('38999000902', jsonb_build_array(
+       zz_test.item('00000000-0000-4000-b000-000000000001', 1, 'Único', 'Azul')))$q$));
+reset role;
+
+-- =============================================================================
 -- Resultado
 -- =============================================================================
 select id, status, label, detail from zz_test.results order by id;

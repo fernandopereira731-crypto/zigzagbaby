@@ -32,7 +32,13 @@ import { formatBRL } from '@/lib/format'
 import { WhatsAppIcon } from '../whatsapp-icon'
 import { whatsappUrl } from '@/lib/site'
 import { useStore } from '../store-context'
-import { createOrder, type CreateOrderResult } from './checkout-service'
+import useSWR from 'swr'
+import {
+  createOrder,
+  fetchCheckoutEnabled,
+  CHECKOUT_MAINTENANCE_MESSAGE,
+  type CreateOrderResult,
+} from './checkout-service'
 import {
   validateCoupon,
   calcCouponDiscount,
@@ -107,6 +113,32 @@ const paymentOptions = [
 const WHATSAPP_URL = whatsappUrl(
   'Olá! Quero finalizar meu pedido na Zig Zag Baby.',
 )
+
+function MaintenanceNotice() {
+  return (
+    <div
+      role="status"
+      className="mt-5 flex flex-col gap-3 rounded-2xl border border-primary/30 bg-primary/5 p-4"
+    >
+      <p className="text-sm font-bold text-foreground">
+        Finalização pelo site em pausa
+      </p>
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        Estamos fazendo uma manutenção rápida. Seu carrinho continua salvo e
+        você pode fazer o pedido agora pelo WhatsApp com nossa equipe.
+      </p>
+      <a
+        href={WHATSAPP_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="inline-flex h-11 items-center justify-center gap-2 rounded-full bg-whatsapp text-sm font-bold text-whatsapp-foreground"
+      >
+        <WhatsAppIcon className="h-5 w-5" />
+        Pedir pelo WhatsApp
+      </a>
+    </div>
+  )
+}
 
 type FieldProps = {
   id: string
@@ -191,6 +223,12 @@ export function CheckoutClient() {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [confirmed, setConfirmed] = useState<CreateOrderResult | null>(null)
+  const { data: checkoutEnabled, mutate: refreshCheckoutEnabled } = useSWR(
+    'checkout-enabled',
+    fetchCheckoutEnabled,
+    { refreshInterval: 60_000 },
+  )
+  const maintenance = checkoutEnabled === false
   // A mesma tentativa de compra reutiliza a chave; mudar o pedido gera uma nova.
   const orderAttemptRef = useRef<{ signature: string; key: string } | null>(null)
   const submittingRef = useRef(false)
@@ -282,7 +320,7 @@ export function CheckoutClient() {
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (submitting) return
+    if (submitting || maintenance) return
     setError(null)
 
     const form = event.currentTarget
@@ -375,11 +413,18 @@ export function CheckoutClient() {
       setConfirmed(result)
       window.scrollTo({ top: 0, behavior: 'smooth' })
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível concluir o pedido. Tente novamente.',
-      )
+      if (
+        err instanceof Error &&
+        err.message.includes(CHECKOUT_MAINTENANCE_MESSAGE)
+      ) {
+        refreshCheckoutEnabled(false, { revalidate: false })
+      } else {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível concluir o pedido. Tente novamente.',
+        )
+      }
     } finally {
       submittingRef.current = false
       setSubmitting(false)
@@ -639,6 +684,8 @@ export function CheckoutClient() {
         </span>
       </div>
 
+      {maintenance && <MaintenanceNotice />}
+
       {error && (
         <div className="mt-5 flex items-start gap-2 rounded-2xl border border-destructive/30 bg-destructive/10 p-3">
           <AlertCircle
@@ -653,7 +700,7 @@ export function CheckoutClient() {
         <button
           type="submit"
           form="checkout-form"
-          disabled={submitting}
+          disabled={submitting || maintenance}
           className="inline-flex h-12 items-center justify-center gap-2 rounded-full bg-primary text-sm font-bold text-primary-foreground transition-transform hover:scale-[1.02] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-70"
         >
           {submitting ? (
@@ -1047,7 +1094,7 @@ export function CheckoutClient() {
           <button
             type="submit"
             form="checkout-form"
-            disabled={submitting}
+            disabled={submitting || maintenance}
             className="inline-flex h-12 flex-1 items-center justify-center gap-2 rounded-full bg-primary text-sm font-bold text-primary-foreground transition-transform active:scale-95 disabled:cursor-not-allowed disabled:opacity-70"
           >
             {submitting ? (
