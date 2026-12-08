@@ -48,7 +48,19 @@ function toMoney(value: unknown): number {
   return Math.round(n * 100) / 100
 }
 
+// A loja trabalha exclusivamente com pagamento na entrega. A integração fica
+// preservada, mas desativada: nenhum pedido novo pode ser direcionado ao
+// Mercado Pago, nem por chamadas diretas a esta rota.
+const MERCADO_PAGO_CHECKOUT_ENABLED = false
+
 export async function POST(request: NextRequest) {
+  if (!MERCADO_PAGO_CHECKOUT_ENABLED) {
+    return NextResponse.json(
+      { error: 'Pagamento online desativado. A loja aceita apenas pagamento na entrega.' },
+      { status: 410 },
+    )
+  }
+
   let body: Body
   try {
     body = (await request.json()) as Body

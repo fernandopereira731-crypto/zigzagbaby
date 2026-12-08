@@ -12,7 +12,7 @@ import {
   CalendarClock,
   CreditCard,
   Banknote,
-  Wallet,
+  QrCode,
   MessageSquare,
   Check,
   Lock,
@@ -81,24 +81,26 @@ const deliveryOptions = [
   },
 ] as const
 
+// Pagamento exclusivamente na entrega. A integração com o Mercado Pago
+// permanece no projeto, desativada, para uso futuro.
 const paymentOptions = [
-  {
-    id: 'mercadopago',
-    icon: Wallet,
-    title: 'Cartão/PIX via Mercado Pago',
-    desc: 'Pagamento online seguro pelo Checkout Pro',
-  },
-  {
-    id: 'card',
-    icon: CreditCard,
-    title: 'Cartão de crédito',
-    desc: 'Em até 6x sem juros',
-  },
   {
     id: 'cash',
     icon: Banknote,
     title: 'Dinheiro na entrega',
     desc: 'Pague ao receber o pedido',
+  },
+  {
+    id: 'pix',
+    icon: QrCode,
+    title: 'Pix na entrega',
+    desc: 'Pague via Pix ao receber o pedido',
+  },
+  {
+    id: 'card',
+    icon: CreditCard,
+    title: 'Cartão na entrega',
+    desc: 'Crédito ou débito na maquininha ao receber',
   },
 ] as const
 
@@ -176,7 +178,7 @@ export function CheckoutClient() {
   const { cartItems, cartCount, removeFromCart, ready } = useStore()
 
   const [delivery, setDelivery] = useState<string>('today')
-  const [payment, setPayment] = useState<string>('mercadopago')
+  const [payment, setPayment] = useState<string>('cash')
   const [summaryOpen, setSummaryOpen] = useState(false)
 
   // Cupom: começa sempre vazio. Nenhum desconto é aplicado sem o cliente
@@ -346,55 +348,8 @@ export function CheckoutClient() {
         couponCode: appliedCoupon ?? undefined,
       })
 
-      // Itens reais do carrinho para exibição no Checkout Pro (montados antes
-      // de limpar o carrinho). O valor cobrado é reconciliado no servidor com
-      // o total autoritativo do pedido.
-      const mpItems = cartItems.map((item) => ({
-        title: item.product.name,
-        quantity: item.quantity,
-        unit_price: item.product.price,
-      }))
-
       // Limpa o carrinho após o pedido ser gravado com sucesso.
       cartItems.forEach((item) => removeFromCart(item.product.id))
-
-      // Pagamento online via Mercado Pago Checkout Pro: gera a preferência no
-      // servidor e redireciona. As demais formas mantêm o fluxo atual.
-      if (payment === 'mercadopago') {
-        const response = await fetch('/api/checkout/mercadopago', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            orderId: result.id,
-            orderNumber: result.order_number,
-            total: result.total,
-            discount: result.discount,
-            shipping: result.shipping,
-            giftFee: result.gift_fee,
-            items: mpItems,
-            payer: {
-              name: customer.name,
-              email: customer.email,
-              phone: customer.phone,
-            },
-          }),
-        })
-
-        const payload = await response.json().catch(() => null)
-        if (response.ok && payload?.init_point) {
-          window.location.href = payload.init_point as string
-          return
-        }
-
-        // Falha ao iniciar o pagamento: o pedido já existe, então mostramos a
-        // confirmação (evita pedido duplicado) com um aviso.
-        setConfirmed(result)
-        setError(
-          'Seu pedido foi registrado, mas não conseguimos abrir o pagamento online. Entraremos em contato pelo WhatsApp para concluir.',
-        )
-        window.scrollTo({ top: 0, behavior: 'smooth' })
-        return
-      }
 
       setConfirmed(result)
       window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -665,16 +620,12 @@ export function CheckoutClient() {
           {submitting ? (
             <>
               <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
-              {payment === 'mercadopago'
-                ? 'Abrindo pagamento...'
-                : 'Enviando pedido...'}
+                Enviando pedido...
             </>
           ) : (
             <>
               <Zap className="h-5 w-5" aria-hidden="true" />
-              {payment === 'mercadopago'
-                ? 'Ir para o pagamento'
-                : 'Finalizar pedido'}
+                Finalizar pedido
             </>
           )}
         </button>
