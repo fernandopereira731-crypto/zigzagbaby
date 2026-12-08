@@ -1,92 +1,192 @@
-# Segurança - procedimento de backup, implantação, testes e recuperação
+# Segurança - estado atual, testes, implantação e reversão
 
 Nada aqui foi executado em produção. Cada etapa em produção depende de autorização expressa.
+
+> **Os testes práticos pelo navegador ainda NÃO foram realizados**, nem na loja nem no painel. Até agora só houve testes de banco em ambiente isolado com dados fictícios (004, 005, 006 e o ciclo completo), leitura de código e checagem de tipos (TypeScript).
 
 ## Arquivos
 
 | Arquivo | Função |
 |---|---|
-| `002_security_hardening.sql` | Funcionários, pedidos, checkout, idempotência, vínculo de pedidos |
+| `002_security_hardening.sql` | Funcionários, pedidos, checkout, pedido manual, idempotência, vínculo de pedidos, travas do caixa |
 | `003_close_public_coupon_read.sql` | Fecha o acesso direto à tabela `coupons` |
 | `003_rollback.sql` | Reverte a 003 |
 | `002_rollback.sql` | Reverte a 002 (recusa rodar com a 003 aplicada) |
-| `002_emergency_checkout.sql` | Volta só a `create_order` original e mantém as outras correções |
-| `004_security_tests.sql` | Testes transacionais (terminam com ROLLBACK) |
-| `005_concurrency_tests.sh` | Testes em sessões paralelas independentes |
-| `run_isolated_tests.sh` | Ciclo completo: aplicar, testar, reverter, comparar, reaplicar e emergência |
+| `002_emergency_checkout.sql` | Último recurso, **não é procedimento normal de recuperação** (ver seção própria) |
+| `004_security_tests.sql` | 130 testes de segurança transacionais (terminam com ROLLBACK) |
+| `005_concurrency_tests.sh` | 31 verificações de concorrência em 8 cenários, com sessões independentes |
+| `006_financial_tests.sql` | 38 testes financeiros transacionais (terminam com ROLLBACK) |
+| `run_isolated_tests.sh` | Ciclo completo: reset, 002, 004, 003, 004, 005, 006, rollback, comparação do estado original e reaplicação |
+
+## Resultado da última rodada (banco isolado, dados fictícios)
+
+- **004:** 130 testes, todos aprovados.
+- **005:** 8 cenários, 31 verificações, todas aprovadas.
+- **006:** 38 de 38 aprovados.
+- **Ciclo completo:** aprovado, inclusive rollback, conferência do estado original e reaplicação.
+
+### O que cada arquivo cobre
+
+- **004 (segurança):** permissões, funcionários e último proprietário, escrita direta em pedidos, preços, Pix, embalagem, frete, cupons, variações e cores, estoque, idempotência sequencial, vínculo por código, limite de tentativas, limite por telefone e cupons fechados pela 003.
+- **005 (concorrência), 8 cenários:**
+  1. última unidade de um produto disputada;
+  2. última unidade de uma variação disputada;
+  3. pedido do site e pedido manual do painel disputando o mesmo estoque;
+  4. item repetido em várias linhas do mesmo pedido;
+  5. prevenção de estoque negativo;
+  6. mesma chave de idempotência em paralelo;
+  7. cupom com limite usado em paralelo;
+  8. admin editando o produto enquanto acontecem vendas (o estoque vendido não é restaurado).
+- **006 (financeiro):** pedido manual, preço negociado, abertura, movimentações e fechamento do caixa, pagamentos, relatórios e o que um cliente comum consegue fazer nessas áreas.
+
+O ROLLBACK do 004 e do 006 desfaz linhas e esquemas, mas **não desfaz o avanço de sequências** (`order_number_seq`, ids). O 005 grava de verdade no banco isolado e apaga as próprias fixtures no final. Nenhum teste chama serviços externos.
+
+## Correções realizadas
+
+**Banco (002 e 003):**
+- `create_order` recalcula no servidor preços, promoções, cupons e frete. Aceita a chamada antiga, então o site atual continua vendendo.
+- Idempotência por chave, inclusive com envios simultâneos.
+- Validação de variação e cor pertencentes ao produto.
+- Limite de 3 pedidos pendentes por telefone por hora e limite de tentativas.
+- `origin = 'site'` obrigatório nos pedidos da loja.
+- Código de vinculação para pedidos sem cadastro (guardado em `zz_private`). A busca insegura por e-mail (`get_orders_by_email`) foi desligada.
+- Bloqueio de escrita direta em pedidos pela chave pública.
+- Proteção de funcionários e do último proprietário.
+- `admin_create_order`: bloqueia as linhas em ordem fixa (produtos, depois variações) e soma itens repetidos antes de baixar o estoque. Recusa desconto, frete e preço negativos.
+- Caixa: movimentações e fechamentos não podem ser alterados nem apagados, e caixa fechado não pode ser reaberto, mesmo com a chave de serviço.
+- 003: a tabela `coupons` deixa de ser lida diretamente. Os cupons são validados só no servidor.
+
+**Aplicação (branch `v0/security-hardening`):**
+- Checkout e conta da cliente usando as novas funções, com formulário de vínculo por código.
+- Painel: ao editar um produto, o estoque só é gravado se o admin mudou o número **e** se o valor no banco ainda for o que estava na tela. Caso contrário, aparece o aviso: "O estoque deste produto mudou enquanto você editava (provavelmente houve uma venda). Nada foi alterado no estoque...".
+- Checkout em manutenção: mostra o botão do WhatsApp e desativa o botão de finalizar.
+
+## Regras comerciais aprovadas
+
+- O preço é o mesmo no catálogo, no carrinho e no checkout. Promoções e cupons são preservados.
+- **Não há desconto exclusivo no Pix.** O pedido cobra `promo_price`/`price`. `pix_price` aparece no catálogo, mas não muda o valor cobrado.
+- Taxa Pix, taxa de embrulho e taxa de entrega agendada ficam fixas em 0 (o painel não tem configuração para elas).
+- O pedido manual do painel aceita preço negociado, desde que não seja negativo.
+- Durante a manutenção do checkout, a compra é feita pelo WhatsApp.
+- O Mercado Pago continua **desativado**.
+- **Não** haverá expiração automática de 30 minutos para pedidos com pagamento na entrega.
 
 ## Controle de aplicação
 
-`zz_backup.migration_runs` registra cada aplicação. Um índice único impede duas aplicações abertas da mesma migração, inclusive se forem disparadas ao mesmo tempo. Os scripts recusam:
+`zz_backup.migration_runs` registra cada aplicação. Um índice único impede duas aplicações abertas da mesma migração, mesmo se forem disparadas ao mesmo tempo. Os scripts recusam:
 - aplicar a 002 ou a 003 de novo;
 - aplicar a 003 sem a 002, ou com a 002 em modo emergencial;
 - reverter a 002 com a 003 aplicada.
 
 `zz_backup.objects` guarda a DDL, o dono e a ACL (com `WITH GRANT OPTION`) de cada função alterada, todas as políticas das tabelas alteradas (inclusive `FOR ALL`) e o comando que desfaz cada objeto criado. O backup continua guardado depois do rollback, até você confirmar a recuperação manualmente (o comando comentado fica no final do `002_rollback.sql`).
 
+Ao entrar em produção, a 002 aborta se `is_admin()` não verificar `is_active`, se `orders.origin` não aceitar `'site'` ou se a RLS estiver desligada.
+
 ## Testes em ambiente isolado (gratuito, sem tocar a produção)
 
 1. Instale o Docker Desktop e o Supabase CLI. Na pasta do projeto, rode `supabase init` e `supabase start`. O banco local fica em `postgresql://postgres:postgres@127.0.0.1:54322/postgres`.
-2. Carregue no banco local **apenas a estrutura** da produção, sem nenhum dado. Para isso, rode `supabase db dump --schema-only -f /tmp/schema.sql`, uma leitura de estrutura feita com a senha do banco, que precisa da sua autorização. Depois aplique o arquivo com `psql "$ZZ_TEST_DB_URL" -f /tmp/schema.sql`.
+2. Carregue no banco local **apenas a estrutura** da produção, sem dados: `supabase db dump --schema-only -f /tmp/schema.sql` (leitura de estrutura, exige a senha do banco e sua autorização) e depois `psql "$ZZ_TEST_DB_URL" -f /tmp/schema.sql`.
 3. Rode `ZZ_TEST_DB_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres bash scripts/security/run_isolated_tests.sh`.
 
 Proteções: os scripts só aceitam `127.0.0.1` ou `localhost`, exigem `zz.isolated_test=yes` e param se o banco tiver usuários ou pedidos reais.
 
-Onde cada teste roda:
-- **Numa única transação (`004`):** permissões, funcionários, acesso direto a pedidos, preços, Pix, embalagem, frete, cupons, variações, estoque, idempotência sequencial, vínculo, limite de tentativas, limite por telefone e cupons da 003.
-- **Em sessões separadas (`005`):** última unidade disputada, mesma chave de idempotência em paralelo e cupom com limite usado em paralelo.
-- **No ciclo (`run_isolated_tests.sh`):** aplicação, bloqueio de reaplicação, reversão com comparação do estado original, reaplicação e emergência.
+## Teste da Preview da Vercel com um Supabase isolado
 
-O ROLLBACK do `004` desfaz linhas e esquemas, mas **não desfaz o avanço de sequências** (`order_number_seq`, ids). O `005` grava de verdade no banco isolado e apaga as próprias fixtures no final. Nenhum teste chama serviços externos.
+O banco local (`supabase start`) não é acessível pela Vercel. Para testar a Preview sem tocar a produção:
+
+1. Crie um **segundo projeto gratuito** no Supabase (teste). O plano gratuito permite 2 projetos ativos.
+2. Carregue nele só a estrutura da produção (passo 2 acima) e dados fictícios. Depois aplique a 002 (e, mais tarde, a 003).
+3. Em Authentication > URL Configuration do projeto de teste, adicione o domínio da Preview (`https://*-zig-zag-baby.vercel.app/**`) nas URLs de redirecionamento.
+4. Na Vercel (Settings > Environment Variables), crie variáveis **apenas para o ambiente Preview e só para a branch `v0/security-hardening`**, com os valores do projeto de teste: `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_SECRET_KEY`, `SUPABASE_JWT_SECRET`, `NEXT_PUBLIC_DEV_SUPABASE_REDIRECT_URL` e as `POSTGRES_*`. Variáveis por branch prevalecem sobre as gerais da Preview.
+   - Atenção: a integração Supabase da Vercel pode sincronizar as variáveis da produção em todos os ambientes. Confira que **nenhuma** variável da Preview dessa branch aponta para a produção.
+   - Deixe `MERCADO_PAGO_ACCESS_TOKEN` e `NEXT_PUBLIC_MERCADO_PAGO_PUBLIC_KEY` vazias ou com credenciais de teste nessa Preview.
+5. Faça um novo deploy da Preview (as variáveis só valem em deploys novos) e mantenha a Deployment Protection ligada.
+6. Antes de qualquer teste, confirme no navegador (DevTools > Network) que as chamadas vão para `https://<ref-do-projeto-de-teste>.supabase.co` e não para o ref da produção.
+7. Teste com dados fictícios: pedido sem cupom, com cupom, sem cadastro com vínculo por código, edição de estoque no painel, caixa (abrir, lançar, fechar), pedido manual e o aviso de manutenção com WhatsApp.
+
+## Backup antes da produção (plano gratuito)
+
+O plano gratuito não oferece backup para baixar, então o backup precisa ser feito por você, numa pasta criptografada.
+
+```
+supabase db dump --db-url $env:DB_URL -f roles.sql --role-only
+supabase db dump --db-url $env:DB_URL -f schema.sql
+supabase db dump --db-url $env:DB_URL -f data.sql --use-copy --data-only
+pg_dump $env:DB_URL -Fc --no-owner -f completo.dump
+```
+
+O que cada comando inclui:
+- `data.sql` (`--data-only`) inclui os **registros** de `auth` (usuários, identidades) e de `storage` (informações dos arquivos), além de `public`. Algumas tabelas internas do Supabase ficam de fora, o que é esperado.
+- `schema.sql` **não inclui** a estrutura dos schemas gerenciados `auth` e `storage`. Gatilhos, funções ou políticas que vocês criaram neles (por exemplo, gatilho em `auth.users` que cria o perfil, ou políticas dos buckets em `storage.objects`) **não** ficam nesse arquivo. Para guardá-los, rode também:
+  `supabase db dump --db-url $env:DB_URL -f auth_storage_schema.sql --schema auth,storage`
+  Esse arquivo serve de registro. Na restauração, aplique dele só o que foi criado por vocês, porque o novo projeto já tem esses schemas.
+- `completo.dump` (`pg_dump` sem `--schema`) inclui todos os schemas, inclusive `auth` e `storage`, com estrutura e registros. É a segunda cópia de segurança. Restaurá-lo inteiro num projeto Supabase gera conflitos nos schemas gerenciados, por isso use `pg_restore --schema=...` ou consulte o arquivo quando precisar.
+- Para confirmar que `auth` e `storage` estão no backup: `Select-String -Path data.sql -Pattern 'COPY "auth"."users"','COPY "storage"."objects"'`.
+- **Não ficam no backup:** os arquivos do Storage (baixe com `rclone` pelas chaves S3 do projeto e apague as chaves depois), as configurações de Authentication (provedores, URLs, modelos de e-mail), Edge Functions e segredos.
+
+Valide a recuperação restaurando num projeto separado e comparando contagens (incluindo `auth.users` e `storage.objects`), políticas, funções, gatilhos e permissões. Depois apague esse projeto, porque ele contém dados pessoais reais (LGPD).
 
 ## Implantação (cada passo depende de autorização)
 
-1. **Backup:** use o backup do painel do Supabase (Database > Backups) e/ou `supabase db dump` (estrutura e dados) guardado fora do servidor.
-2. Ciclo completo aprovado no ambiente isolado.
-3. `002_security_hardening.sql`. O site atual continua vendendo, porque a nova `create_order` aceita a chamada antiga.
-4. Publicar o frontend desta branch.
-5. Testar uma compra real de pouco valor sem cupom, uma com cupom e uma sem cadastro com vínculo.
-6. `003_close_public_coupon_read.sql`.
+1. Backup acima, com a recuperação validada.
+2. Ciclo completo aprovado no ambiente isolado e Preview testada com o Supabase isolado.
+3. `002_security_hardening.sql` em horário de pouco movimento. O site atual continua vendendo.
+4. Teste no site atual um pedido sem cupom.
+5. Publique o frontend desta branch como Preview, depois promova para produção e repita um pedido rápido.
+6. `003_close_public_coupon_read.sql` e teste de novo um pedido com cupom.
+7. Acompanhe pedidos e logs nas primeiras horas.
 
-## Reversão (sempre nesta ordem)
+## Reversão (procedimento normal, sempre nesta ordem)
 
 1. `003_rollback.sql`, se a 003 estiver aplicada.
-2. Reverter o frontend para a implantação anterior (Instant Rollback da Vercel).
+2. Instant Rollback do frontend na Vercel.
 3. `002_rollback.sql`.
 
-Nessa ordem não é preciso modo de manutenção, porque cada passo mantém o checkout funcionando. Se o frontend for revertido **antes** do `003_rollback`, o checkout antigo deixa de validar cupons (os pedidos sem cupom continuam funcionando). Nesse caso, rode o `003_rollback.sql` imediatamente.
+Nessa ordem não é preciso modo de manutenção, porque cada passo mantém o checkout funcionando. Se o frontend for revertido **antes** do `003_rollback`, o checkout antigo deixa de validar cupons (pedidos sem cupom continuam funcionando). Nesse caso, rode o `003_rollback.sql` imediatamente.
 
-A reversão não apaga nem altera pedidos, itens, vínculos de clientes, estoque, cupons usados, caixa ou registros financeiros. O schema `zz_private` é mantido, então, ao reaplicar a 002, os códigos de vinculação já entregues continuam válidos. Depois da reversão, o frontend antigo volta a usar `get_orders_by_email` (busca por e-mail, insegura). O ideal é reaplicar a 002 assim que possível.
+### Pedidos criados depois das migrações
 
-## Recuperação emergencial
+Os rollbacks só mexem em funções, políticas, gatilhos e permissões. Eles não apagam nem alteram pedidos, itens, vínculos de clientes, estoque, cupons usados, caixa ou registros financeiros. O estoque já baixado continua baixado e o schema `zz_private` é mantido, então os códigos de vinculação entregues voltam a valer se a 002 for reaplicada.
 
-Use quando a nova `create_order` estiver recusando pedidos legítimos. A ordem é: `003_rollback.sql` (se aplicada), depois reverter o frontend, depois `002_emergency_checkout.sql`. Volta apenas a `create_order` original.
+Limites desta garantia:
+- O ciclo testou o rollback sem pedidos persistentes criados depois da migração (o 005 apaga as próprias fixtures). Pedidos reais criados entre a aplicação e o rollback **não foram testados**.
+- Depois do rollback, o frontend antigo não usa os códigos de vinculação e volta a usar `get_orders_by_email` (busca por e-mail, insegura). Reaplique a 002 assim que possível.
+- As travas do caixa saem com o rollback. Movimentações e fechamentos voltam a poder ser alterados pelo painel antigo.
 
-Continuam valendo:
-- a proteção de funcionários e do último proprietário;
-- o bloqueio de escrita direta em pedidos;
-- a busca por e-mail desligada.
+Antes e depois do rollback, registre e compare:
+```
+select count(*), max(created_at) from public.orders;
+select count(*) from public.order_items;
+select sum(stock) from public.products;
+```
+Os números devem ser iguais antes e depois de cada passo da reversão.
 
-Ficam suspensos temporariamente:
-- o limite por telefone;
-- a idempotência;
-- a validação de variação e cor;
-- o código de vinculação;
-- `origin = 'site'`.
+## `002_emergency_checkout.sql` (último recurso, não é recuperação normal)
 
-Para sair da emergência: `002_rollback.sql`, depois a 002 corrigida.
+**Não use como procedimento normal de recuperação.** O caminho normal é a reversão acima. Este arquivo só existe para o caso extremo em que a nova `create_order` recusa pedidos legítimos e a reversão completa não é possível. Ele volta apenas a `create_order` original e reabre:
+- pedidos falsos em massa (o limite por telefone cai);
+- pedidos duplicados por reenvio (a idempotência cai);
+- pedidos com variação ou cor inexistente ou de outro produto;
+- pedidos sem código de vinculação;
+- pedidos sem `origin = 'site'`.
+
+Continuam valendo a proteção de funcionários e do último proprietário, o bloqueio de escrita direta em pedidos, a busca por e-mail desligada e os cupons fechados (se a 003 estiver aplicada). Para sair da emergência: `002_rollback.sql`, depois a 002 corrigida. O uso dele depende de autorização específica.
 
 ## Pedidos antigos feitos sem cadastro
 
-Esses pedidos não têm código de vinculação, e a busca por e-mail continua desligada. O procedimento seguro é este: a cliente fala com a loja pelo WhatsApp e o proprietário confere nome, telefone e itens do pedido. Depois, o proprietário associa o pedido no SQL Editor com `update public.orders set profile_id = '<id da conta>' where order_number = '<número>' and profile_id is null;`.
+Esses pedidos não têm código de vinculação, e a busca por e-mail continua desligada. A cliente fala com a loja pelo WhatsApp, o proprietário confere nome, telefone e itens e associa o pedido no SQL Editor com `update public.orders set profile_id = '<id da conta>' where order_number = '<número>' and profile_id is null;`.
 
-## Limitações conhecidas
+## Riscos restantes
 
-- O limite de 3 pedidos pendentes por telefone por hora é uma proteção parcial: quem usa vários telefones consegue contorná-lo.
-- O firewall da Vercel não protege chamadas feitas diretamente ao Supabase com a chave pública. A proteção real fica no banco.
-- `pix_price` aparece no catálogo, mas o pedido cobra `promo_price`/`price` e não aplica desconto Pix (é o comportamento atual). A taxa Pix, a de embrulho e a de entrega agendada ficam fixas em 0 dentro da `create_order`, porque o painel não tem configuração para elas.
-- Ao entrar em produção, a 002 aborta se `is_admin()` não verificar `is_active`, se `orders.origin` não aceitar `'site'` ou se a RLS estiver desligada.
-- `admin_create_order` não foi alterada. A ordem de bloqueio de linhas dela não foi auditada.
+- **Testes pelo navegador ainda não realizados** (loja e painel). A mensagem de estoque desatualizado e o aviso de manutenção com WhatsApp só foram conferidos por leitura de código.
+- Aplicar a 002 e a 003 em produção fora da ordem do runner não foi testado.
+- Rollback com pedidos reais criados depois das migrações não foi testado (ver seção acima).
+- O caixa barra alterações sem mostrar erro. Hoje nenhuma tela edita lançamentos, mas uma tela futura poderia parecer salvar sem ter salvado.
+- A proteção contra salvar estoque desatualizado no painel só vale depois que esta versão for publicada.
+- O limite de 3 pedidos pendentes por telefone por hora é parcial: quem usa vários telefones consegue contorná-lo.
+- O firewall da Vercel não protege chamadas diretas ao Supabase com a chave pública. A proteção real fica no banco.
+- As sequências avançam durante os testes transacionais (só afeta o banco isolado).
+- O plano gratuito não tem backup baixável. Sem o backup manual validado, não há como voltar os dados.
 
 ## Pendências futuras (fora deste escopo)
 
@@ -96,5 +196,3 @@ Esses pedidos não têm código de vinculação, e a busca por e-mail continua d
 - CAPTCHA e proteção adicional contra pedidos falsos
 - Migração da criação de pedidos para uma rota protegida do servidor
 - Reserva temporária de estoque para futuros pagamentos online
-
-A expiração automática de 30 minutos para pedidos com pagamento na entrega **não** será implementada. O Mercado Pago continua desativado.
