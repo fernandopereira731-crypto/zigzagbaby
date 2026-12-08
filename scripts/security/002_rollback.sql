@@ -79,6 +79,9 @@ begin
   update zz_backup.migration_runs set rolled_back_at = now() where id = v_run;
 end $$;
 
+-- 4. Chave de manutenção criada pelo 002.
+alter table public.store_settings drop column if exists checkout_enabled;
+
 commit;
 
 -- -----------------------------------------------------------------------------

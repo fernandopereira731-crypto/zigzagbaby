@@ -46,6 +46,8 @@ export type ProductFormValues = {
   description: string
   color: string
   sizes: string[]
+  /** Estoque de cada tamanho. Com tamanhos, só ele conta; sem tamanhos vale `stock`. */
+  sizeStock: Record<string, number>
   price: number
   promoPrice: number | null
   /** Preço de custo (armazenado na tabela admin-only product_costs). */
@@ -264,7 +266,7 @@ export async function getProduct(id: string): Promise<ProductDetail> {
        stock, low_stock_threshold, status, sku, barcode, weight_kg, dimensions,
        category_id,
        product_images ( image_path, sort_order ),
-       product_variants ( size ),
+       product_variants ( size, stock ),
        product_costs ( cost_price )`,
     )
     .eq('id', id)
@@ -282,6 +284,11 @@ export async function getProduct(id: string): Promise<ProductDetail> {
         .filter((s: string | null): s is string => Boolean(s)),
     ),
   ) as string[]
+  const sizeStock: Record<string, number> = {}
+  for (const v of p.product_variants ?? []) {
+    if (!v.size) continue
+    sizeStock[v.size] = (sizeStock[v.size] ?? 0) + (Number(v.stock) || 0)
+  }
 
   return {
     id: p.id,
@@ -291,6 +298,7 @@ export async function getProduct(id: string): Promise<ProductDetail> {
     description: p.description ?? '',
     color: p.color ?? '',
     sizes,
+    sizeStock,
     price: Number(p.price) || 0,
     promoPrice: p.promo_price != null ? Number(p.promo_price) : null,
     costPrice: (() => {
@@ -325,7 +333,11 @@ function buildProductRow(values: ProductFormValues) {
     category_id: values.categoryId || null,
     price: values.price,
     promo_price: values.promoPrice,
-    stock: values.stock,
+    // Com tamanhos, o estoque geral é só um espelho da soma (nunca é baixado).
+    stock:
+      values.sizes.length > 0
+        ? values.sizes.reduce((s, size) => s + sizeStockOf(values, size), 0)
+        : values.stock,
     low_stock_threshold:
       Number.isFinite(values.lowStockThreshold) && values.lowStockThreshold >= 0
         ? Math.round(values.lowStockThreshold)
@@ -339,23 +351,48 @@ function buildProductRow(values: ProductFormValues) {
   }
 }
 
-/** Grava as variações (uma por tamanho) do produto. */
+function sizeStockOf(values: ProductFormValues, size: string): number {
+  const n = Number(values.sizeStock?.[size])
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
+}
+
+/**
+ * Sincroniza as variações (uma por tamanho) sem apagar as existentes:
+ * atualiza o estoque dos tamanhos mantidos, cria os novos e remove só os
+ * tamanhos desmarcados. Assim o vínculo dos pedidos com a variação é mantido.
+ */
 async function replaceVariants(
   productId: string,
   values: ProductFormValues,
 ) {
   const supabase = client()
-  await supabase.from('product_variants').delete().eq('product_id', productId)
-  if (values.sizes.length === 0) return
-  const perSize = Math.floor((values.stock || 0) / values.sizes.length)
-  const rows = values.sizes.map((size) => ({
-    product_id: productId,
-    color: values.color || null,
-    size,
-    stock: perSize,
-  }))
-  const { error } = await supabase.from('product_variants').insert(rows)
-  if (error) throw new Error(error.message)
+  const { data: existing, error: readError } = await supabase
+    .from('product_variants')
+    .select('id, size')
+    .eq('product_id', productId)
+  if (readError) throw new Error(readError.message)
+
+  const wanted = new Set(values.sizes)
+  const bySize = new Map<string, string>()
+  const toDelete: string[] = []
+  for (const v of (existing ?? []) as { id: string; size: string | null }[]) {
+    if (v.size && wanted.has(v.size) && !bySize.has(v.size)) bySize.set(v.size, v.id)
+    else toDelete.push(v.id)
+  }
+
+  for (const size of values.sizes) {
+    const id = bySize.get(size)
+    const row = { color: values.color || null, size, stock: sizeStockOf(values, size) }
+    const { error } = id
+      ? await supabase.from('product_variants').update(row).eq('id', id)
+      : await supabase.from('product_variants').insert({ ...row, product_id: productId })
+    if (error) throw new Error(error.message)
+  }
+
+  if (toDelete.length > 0) {
+    const { error } = await supabase.from('product_variants').delete().in('id', toDelete)
+    if (error) throw new Error(error.message)
+  }
 }
 
 /** Grava as imagens do produto (substitui as anteriores). */

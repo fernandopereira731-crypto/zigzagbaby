@@ -32,6 +32,7 @@ const emptyValues: ProductFormValues = {
   description: '',
   color: '',
   sizes: [],
+  sizeStock: {},
   price: 0,
   promoPrice: null,
   costPrice: 0,
@@ -281,7 +282,7 @@ export function ProductForm({
             </Field>
             <Field
               label="Tamanhos disponíveis"
-              hint="O estoque informado é distribuído igualmente entre os tamanhos."
+              hint="Com tamanhos marcados, o estoque é informado por tamanho."
             >
               <div className="flex flex-wrap gap-2">
                 {allSizes.map((size) => (
@@ -366,14 +367,50 @@ export function ProductForm({
             <h3 className="font-serif text-lg font-semibold text-foreground">
               Estoque e status
             </h3>
-            <Field label="Estoque">
-              <TextInput
-                type="number"
-                placeholder="0"
-                value={values.stock || ''}
-                onChange={(e) => set('stock', Math.max(0, Math.round(toNumber(e.target.value))))}
-              />
-            </Field>
+            {values.sizes.length > 0 ? (
+              <fieldset className="flex flex-col gap-2">
+                <legend className="mb-1 text-sm font-medium text-foreground">
+                  Estoque por tamanho
+                </legend>
+                {allSizes
+                  .filter((size) => values.sizes.includes(size))
+                  .map((size) => (
+                    <label key={size} className="flex items-center justify-between gap-3 text-sm">
+                      <span className="font-medium text-foreground">{size}</span>
+                      <TextInput
+                        type="number"
+                        min={0}
+                        placeholder="0"
+                        className="w-24"
+                        aria-label={`Estoque do tamanho ${size}`}
+                        value={values.sizeStock[size] || ''}
+                        onChange={(e) =>
+                          setValues((prev) => ({
+                            ...prev,
+                            sizeStock: {
+                              ...prev.sizeStock,
+                              [size]: Math.max(0, Math.round(toNumber(e.target.value))),
+                            },
+                          }))
+                        }
+                      />
+                    </label>
+                  ))}
+                <p className="text-xs text-muted-foreground">
+                  Total:{' '}
+                  {values.sizes.reduce((s, size) => s + (values.sizeStock[size] || 0), 0)} unidades
+                </p>
+              </fieldset>
+            ) : (
+              <Field label="Estoque">
+                <TextInput
+                  type="number"
+                  placeholder="0"
+                  value={values.stock || ''}
+                  onChange={(e) => set('stock', Math.max(0, Math.round(toNumber(e.target.value))))}
+                />
+              </Field>
+            )}
             <Field
               label="Alerta de estoque baixo"
               hint="Avisa quando o estoque ficar igual ou abaixo deste número."

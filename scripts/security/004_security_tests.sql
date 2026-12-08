@@ -550,9 +550,9 @@ reset role;
 select zz_test.check('E14 E4 gravou a variação Rosa',
   (select variant_id = '00000000-0000-4000-c000-000000000032' and color = 'Rosa'
      from public.order_items where order_id = (zz_test.get('e4')->>'id')::uuid));
-select zz_test.check('E15 estoque: variação P 10 -> 5 e produto 500 -> 495; falhas não baixaram',
+select zz_test.check('E15 estoque: variação P 10 -> 5; estoque geral do produto com tamanho fica em 500; falhas não baixaram',
   (select stock = 5 from public.product_variants where id = '00000000-0000-4000-c000-000000000021')
-  and (select stock = 495 from public.products where id = '00000000-0000-4000-b000-000000000002'));
+  and (select stock = 500 from public.products where id = '00000000-0000-4000-b000-000000000002'));
 select zz_test.check('E16 estoque P1: 500 - (C0 1 + D1..D5 10 + D20 1) = 488',
   (select stock = 488 from public.products where id = '00000000-0000-4000-b000-000000000001'));
 

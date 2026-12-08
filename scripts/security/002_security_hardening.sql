@@ -559,6 +559,14 @@ revoke all on function public.validate_coupon(text, numeric) from public;
 grant execute on function public.validate_coupon(text, numeric) to anon, authenticated;
 
 -- -----------------------------------------------------------------------------
+-- 6b. Chave de manutenção do checkout (store_settings.checkout_enabled)
+-- Desligada pelo painel, a create_order recusa novos pedidos do site sem
+-- afrouxar nenhuma proteção. Pedidos manuais do painel continuam funcionando.
+-- -----------------------------------------------------------------------------
+alter table public.store_settings
+  add column if not exists checkout_enabled boolean not null default true;
+
+-- -----------------------------------------------------------------------------
 -- 7. Nova create_order
 -- -----------------------------------------------------------------------------
 do $$
@@ -645,6 +653,12 @@ declare
   v_order_id uuid;
   v_order_number text;
 begin
+  -- ---------- manutenção ----------
+  if exists (select 1 from public.store_settings s where s.checkout_enabled = false) then
+    raise exception 'O checkout está temporariamente em manutenção. Tente novamente em instantes.'
+      using errcode = 'P0001';
+  end if;
+
   -- ---------- dados do cliente ----------
   if p_customer is null or jsonb_typeof(p_customer) <> 'object' then
     raise exception 'Dados do cliente inválidos.' using errcode = 'P0001';
@@ -886,8 +900,11 @@ begin
     end if;
   end loop;
 
+  -- Regra única de estoque (igual à admin_create_order e à admin_delete_order):
+  -- produto com variação baixa só a variação; produto sem variação baixa o geral.
   for r in select (l->>'product_id')::uuid as pid, sum((l->>'qty')::int) as qty, min(l->>'name') as name
-             from jsonb_array_elements(v_lines) l group by 1 order by 1
+             from jsonb_array_elements(v_lines) l
+            where l->>'variant_id' is null group by 1 order by 1
   loop
     update public.products p set stock = p.stock - r.qty
      where p.id = r.pid and coalesce(p.stock, 0) >= r.qty;
