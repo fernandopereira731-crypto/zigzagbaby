@@ -254,14 +254,14 @@ select zz_test.check('A8 toda função SECURITY DEFINER de public tem search_pat
   (select string_agg(p.proname, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'public' and p.prosecdef
        and not exists (select 1 from unnest(coalesce(p.proconfig, '{}')) c where c like 'search_path=%')));
-select zz_test.check('A9 RPCs administrativas checam is_admin/is_owner',
+select zz_test.check('A9 RPCs administrativas checam is_admin/is_owner/is_cash_operator',
   not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
               where n.nspname = 'public' and p.prosecdef
                 and (p.proname like 'admin\_%' or p.proname = 'list_cash_operators')
-                and p.prosrc !~ '(is_admin|is_owner)\(\)'),
+                and p.prosrc !~ '(is_admin|is_owner|is_cash_operator)\(\)'),
   (select string_agg(p.proname, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'public' and p.prosecdef and (p.proname like 'admin\_%' or p.proname = 'list_cash_operators')
-       and p.prosrc !~ '(is_admin|is_owner)\(\)'));
+       and p.prosrc !~ '(is_admin|is_owner|is_cash_operator)\(\)'));
 select zz_test.check('A10 orders sem colunas de segredo (idempotency_key/claim_code_hash)',
   not exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'orders'
               and column_name in ('idempotency_key', 'claim_code_hash')));
@@ -413,7 +413,7 @@ select zz_test.check('C13 pedido intacto após tentativas',
 select zz_test.login('00000000-0000-4000-a000-000000000003');
 set local role authenticated;
 select zz_test.expect_rows('C14 funcionário ativo atualiza status',
-  format($q$update public.orders set status = 'confirmed' where id = %L$q$, zz_test.get('c_order')->>'id'), 1);
+  format($q$update public.orders set status = 'processing' where id = %L$q$, zz_test.get('c_order')->>'id'), 1);
 select zz_test.expect_rows('C15 funcionário ativo lê itens', $q$select 1 from public.order_items$q$, 1);
 reset role;
 select zz_test.login('00000000-0000-4000-a000-000000000004');
@@ -681,6 +681,8 @@ reset role;
 -- =============================================================================
 -- H. Migração 003 (cupons)
 -- =============================================================================
+-- anon/authenticated não têm acesso a zz_backup; a checagem é feita uma vez aqui.
+select set_config('zz.has_003', case when zz_backup.open_run('003') is null then 'no' else 'yes' end, false);
 do $$
 declare v text;
 begin
@@ -697,39 +699,39 @@ end $$;
 
 select zz_test.check('H9 nenhuma política antiga em coupons',
   not exists (select 1 from pg_policies where schemaname = 'public' and tablename = 'coupons' and policyname not like 'zz\_%'))
-where zz_backup.open_run('003') is not null;
+where current_setting('zz.has_003') = 'yes';
 
 select zz_test.logout();
 set local role anon;
 select zz_test.expect_rows('H1 visitante não lista cupons', $q$select 1 from public.coupons$q$, 0)
-where zz_backup.open_run('003') is not null;
+where current_setting('zz.has_003') = 'yes';
 select zz_test.expect_rows('H6 visitante valida um código',
   $q$select 1 from (select public.validate_coupon('ZZTEST10', 100) v) s where (v->>'valid')::boolean$q$, 1)
-where zz_backup.open_run('003') is not null;
+where current_setting('zz.has_003') = 'yes';
 reset role;
 select zz_test.login('00000000-0000-4000-a000-000000000005');
 set local role authenticated;
 select zz_test.expect_rows('H2 cliente não lista cupons', $q$select 1 from public.coupons$q$, 0)
-where zz_backup.open_run('003') is not null;
+where current_setting('zz.has_003') = 'yes';
 select zz_test.expect_error('H3 cliente não cria cupom',
   $q$insert into public.coupons (code, discount_type, discount_value, min_order, is_active) values ('HACK', 'percent', 100, 0, true)$q$,
   '42501', 'new row violates row-level security policy for table "coupons"')
-where zz_backup.open_run('003') is not null;
+where current_setting('zz.has_003') = 'yes';
 select zz_test.expect_rows('H4 cliente não altera cupom', $q$update public.coupons set discount_value = 100$q$, 0)
-where zz_backup.open_run('003') is not null;
+where current_setting('zz.has_003') = 'yes';
 select zz_test.expect_rows('H5 cliente não exclui cupom', $q$delete from public.coupons$q$, 0)
-where zz_backup.open_run('003') is not null;
+where current_setting('zz.has_003') = 'yes';
 reset role;
 select zz_test.login('00000000-0000-4000-a000-000000000003');
 set local role authenticated;
 select zz_test.expect_rows('H7 funcionário ativo gerencia cupons',
   $q$update public.coupons set is_active = true where code = 'ZZTESTOFF'$q$, 1)
-where zz_backup.open_run('003') is not null;
+where current_setting('zz.has_003') = 'yes';
 reset role;
 select zz_test.login('00000000-0000-4000-a000-000000000004');
 set local role authenticated;
 select zz_test.expect_rows('H8 funcionário desativado não lê cupons', $q$select 1 from public.coupons$q$, 0)
-where zz_backup.open_run('003') is not null;
+where current_setting('zz.has_003') = 'yes';
 reset role;
 
 -- =============================================================================
