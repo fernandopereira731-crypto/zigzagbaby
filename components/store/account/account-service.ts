@@ -54,17 +54,12 @@ export type FavoriteProduct = {
   name: string
   image: string
   price: number
-  pixPrice: number
   category: string
 }
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
-
-function round2(n: number) {
-  return Math.round(n * 100) / 100
-}
 
 async function requireUserId(): Promise<string> {
   const supabase = createClient()
@@ -443,7 +438,7 @@ export async function fetchFavoriteProducts(
   const { data, error } = await supabase
     .from('products')
     .select(
-      `id, slug, name, price, pix_price, promo_price,
+      `id, slug, name, price, promo_price,
        categories ( name ),
        product_images ( image_path, sort_order )`,
     )
@@ -459,16 +454,14 @@ export async function fetchFavoriteProducts(
     const images = [...(row.product_images ?? [])].sort(
       (a: any, b: any) => (a.sort_order ?? 0) - (b.sort_order ?? 0),
     )
-    const price = Number(row.price ?? 0)
-    const pixPrice =
-      row.pix_price != null ? Number(row.pix_price) : round2(price * 0.95)
+    const price =
+      row.promo_price != null ? Number(row.promo_price) : Number(row.price ?? 0)
     return {
       id: row.id,
       slug: row.slug,
       name: row.name,
       image: images[0]?.image_path ?? '/placeholder.svg',
       price,
-      pixPrice,
       category: row.categories?.name ?? 'Loja',
     }
   })

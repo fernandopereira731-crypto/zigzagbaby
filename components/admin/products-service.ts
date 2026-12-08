@@ -47,7 +47,6 @@ export type ProductFormValues = {
   color: string
   sizes: string[]
   price: number
-  pixPrice: number | null
   promoPrice: number | null
   /** Preço de custo (armazenado na tabela admin-only product_costs). */
   costPrice: number
@@ -123,16 +122,15 @@ async function uploadPhotos(
   return urls
 }
 
-/** Preço de venda efetivo: usa promo/pix quando forem menores que o preço cheio. */
+/**
+ * Preço de venda efetivo, idêntico ao cobrado no checkout do site:
+ * coalesce(promo_price, price). Igual para Pix, dinheiro e cartão.
+ */
 export function effectiveSalePrice(
   price: number,
-  pixPrice: number | null,
   promoPrice: number | null,
 ): number {
-  const candidates = [price, pixPrice, promoPrice].filter(
-    (v): v is number => typeof v === 'number' && v > 0,
-  )
-  return candidates.length ? Math.min(...candidates) : price || 0
+  return promoPrice != null ? promoPrice : price || 0
 }
 
 /** Margem em reais e percentual a partir do preço efetivo e do custo. */
@@ -194,7 +192,7 @@ export async function listProducts(): Promise<AdminProductRow[]> {
     supabase
       .from('products')
       .select(
-        `id, name, brand, price, pix_price, promo_price, stock, status,
+        `id, name, brand, price, promo_price, stock, status,
          low_stock_threshold,
          categories ( name ),
          product_images ( image_path, sort_order ),
@@ -226,14 +224,13 @@ export async function listProducts(): Promise<AdminProductRow[]> {
     const threshold = Number(p.low_stock_threshold) || 0
 
     const price = Number(p.price) || 0
-    const pixPrice = p.pix_price != null ? Number(p.pix_price) : null
     const promoPrice = p.promo_price != null ? Number(p.promo_price) : null
     // product_costs é 1:1 (pode vir como objeto ou array dependendo do join).
     const rawCost = Array.isArray(p.product_costs)
       ? p.product_costs[0]?.cost_price
       : p.product_costs?.cost_price
     const cost = rawCost != null ? Number(rawCost) : 0
-    const effectivePrice = effectiveSalePrice(price, pixPrice, promoPrice)
+    const effectivePrice = effectiveSalePrice(price, promoPrice)
     const { margin, marginPercent } = computeMargin(effectivePrice, cost)
 
     return {
@@ -263,7 +260,7 @@ export async function getProduct(id: string): Promise<ProductDetail> {
   const { data, error } = await supabase
     .from('products')
     .select(
-      `id, name, description, brand, color, price, pix_price, promo_price,
+      `id, name, description, brand, color, price, promo_price,
        stock, low_stock_threshold, status, sku, barcode, weight_kg, dimensions,
        category_id,
        product_images ( image_path, sort_order ),
@@ -295,7 +292,6 @@ export async function getProduct(id: string): Promise<ProductDetail> {
     color: p.color ?? '',
     sizes,
     price: Number(p.price) || 0,
-    pixPrice: p.pix_price != null ? Number(p.pix_price) : null,
     promoPrice: p.promo_price != null ? Number(p.promo_price) : null,
     costPrice: (() => {
       const raw = Array.isArray(p.product_costs)
@@ -328,7 +324,6 @@ function buildProductRow(values: ProductFormValues) {
     color: values.color || null,
     category_id: values.categoryId || null,
     price: values.price,
-    pix_price: values.pixPrice,
     promo_price: values.promoPrice,
     stock: values.stock,
     low_stock_threshold:

@@ -33,7 +33,6 @@ const emptyValues: ProductFormValues = {
   color: '',
   sizes: [],
   price: 0,
-  pixPrice: null,
   promoPrice: null,
   costPrice: 0,
   stock: 0,
@@ -126,19 +125,15 @@ export function ProductForm({
     [values.name, values.price, saving],
   )
 
-  // Margem calculada em tempo real a partir do preço efetivo (promo/pix) e do custo.
+  // Margem calculada a partir do preço efetivo (promocional ou cheio) e do custo.
   const marginInfo = useMemo(() => {
-    const salePrice = effectiveSalePrice(
-      values.price,
-      values.pixPrice,
-      values.promoPrice,
-    )
+    const salePrice = effectiveSalePrice(values.price, values.promoPrice)
     const { margin, marginPercent } = computeMargin(
       salePrice,
       values.costPrice || 0,
     )
     return { salePrice, margin, marginPercent }
-  }, [values.price, values.pixPrice, values.promoPrice, values.costPrice])
+  }, [values.price, values.promoPrice, values.costPrice])
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -319,14 +314,6 @@ export function ProductForm({
                 placeholder="129,90"
                 value={values.price}
                 onValueChange={(n) => set('price', n ?? 0)}
-              />
-            </Field>
-            <Field label="Preço no PIX (R$)" hint="Costuma ter 5% de desconto.">
-              <MoneyInput
-                allowNull
-                placeholder="123,40"
-                value={values.pixPrice}
-                onValueChange={(n) => set('pixPrice', n)}
               />
             </Field>
             <Field label="Preço promocional (R$)">

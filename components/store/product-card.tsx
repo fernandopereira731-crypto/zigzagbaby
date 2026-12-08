@@ -189,12 +189,11 @@ export function ProductCard({ product }: { product: PublicProduct }) {
           </div>
           <div className="mt-0.5 flex items-baseline gap-1.5">
             <span className="text-xl font-extrabold text-primary">
-              {formatBRL(product.pixPrice)}
+              {formatBRL(product.price)}
             </span>
-            <span className="text-xs font-bold text-primary">no PIX</span>
           </div>
           <p className="text-xs text-muted-foreground">
-            ou {formatBRL(product.price)} em até 3x sem juros
+            ou em até 3x sem juros
           </p>
         </div>
 
@@ -279,14 +278,11 @@ export function ProductCard({ product }: { product: PublicProduct }) {
                         </h3>
                         <div className="mt-1 flex items-baseline gap-1.5">
                           <span className="text-xl font-extrabold text-primary">
-                            {formatBRL(product.pixPrice)}
-                          </span>
-                          <span className="text-xs font-bold text-primary">
-                            no PIX
+                            {formatBRL(product.price)}
                           </span>
                         </div>
                         <p className="text-xs text-muted-foreground">
-                          ou {formatBRL(product.price)} em até 3x sem juros
+                          ou em até 3x sem juros
                         </p>
                       </div>
                     </div>

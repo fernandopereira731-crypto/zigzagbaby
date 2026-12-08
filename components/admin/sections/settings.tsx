@@ -285,7 +285,7 @@ export function SettingsSection() {
             <Field label="Chave PIX">
               <TextInput defaultValue="financeiro@zigzagbaby.com.br" />
             </Field>
-            <Toggle label="Aceitar PIX" hint="Com 5% de desconto" defaultOn />
+            <Toggle label="Aceitar PIX" hint="Mesmo preço das demais formas de pagamento" defaultOn />
             <Field label="Token do Mercado Pago">
               <TextInput
                 type="password"

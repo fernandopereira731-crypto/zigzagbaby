@@ -444,10 +444,7 @@ export function FavoritesPanel() {
                   {fav.name}
                 </p>
                 <p className="text-sm font-extrabold text-foreground">
-                  {formatBRL(fav.pixPrice)}{' '}
-                  <span className="text-xs font-medium text-muted-foreground">
-                    no PIX
-                  </span>
+                  {formatBRL(fav.price)}
                 </p>
                 <button
                   type="button"

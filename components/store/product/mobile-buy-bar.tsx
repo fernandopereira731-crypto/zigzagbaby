@@ -31,9 +31,9 @@ export function MobileBuyBar({ product }: { product: PublicProduct }) {
     <div className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-background/95 px-3 py-2.5 shadow-[0_-8px_24px_-12px_rgba(0,0,0,0.15)] backdrop-blur-md lg:hidden">
       <div className="flex items-center gap-2">
         <div className="flex flex-col leading-none">
-          <span className="text-[11px] text-muted-foreground">no PIX</span>
+          <span className="text-[11px] text-muted-foreground">por</span>
           <span className="text-lg font-extrabold text-primary">
-            {formatBRL(product.pixPrice)}
+            {formatBRL(product.price)}
           </span>
         </div>
         <a

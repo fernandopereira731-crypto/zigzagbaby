@@ -16,8 +16,8 @@ export type PublicProduct = {
   brand: string | null
   sku: string | null
   color: string | null
+  /** Preço único cobrado no checkout para qualquer forma de pagamento. */
   price: number
-  pixPrice: number
   oldPrice?: number
   image: string
   image2: string

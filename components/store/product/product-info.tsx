@@ -163,12 +163,11 @@ export function ProductInfo({
         )}
         <div className="mt-1 flex items-baseline gap-2">
           <span className="text-4xl font-extrabold text-primary">
-            {formatBRL(product.pixPrice)}
+            {formatBRL(product.price)}
           </span>
-          <span className="text-sm font-bold text-primary">no PIX</span>
         </div>
         <p className="mt-1 text-sm text-muted-foreground">
-          ou {formatBRL(product.price)} em até{' '}
+          Mesmo preço no Pix, dinheiro ou cartão, em até{' '}
           <strong className="text-foreground">3x sem juros</strong>
         </p>
       </div>

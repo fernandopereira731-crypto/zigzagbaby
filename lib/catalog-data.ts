@@ -27,10 +27,6 @@ export type {
 
 const SIZE_ORDER = ['RN', 'P', 'M', 'G', 'GG', '1', '2', '3', '4', '6', '8', '10']
 
-function round2(n: number) {
-  return Math.round(n * 100) / 100
-}
-
 function sortSizes(sizes: string[]): string[] {
   return [...sizes].sort((a, b) => {
     const ia = SIZE_ORDER.indexOf(a)
@@ -78,10 +74,14 @@ function mapProduct(row: any): PublicProduct {
     .map((c: string) => c.trim())
     .filter(Boolean)
 
-  const price = Number(row.price ?? 0)
-  const pixPrice = row.pix_price != null ? Number(row.pix_price) : round2(price * 0.95)
+  // Mesmo preço cobrado pelo checkout no servidor: coalesce(promo_price, price).
+  // O preço é igual para Pix, dinheiro e cartão; pix_price é mantido só como histórico.
+  const basePrice = Number(row.price ?? 0)
+  const promoPrice = row.promo_price != null ? Number(row.promo_price) : null
+  const price = promoPrice ?? basePrice
   const compareAt = row.compare_at_price != null ? Number(row.compare_at_price) : null
-  const oldPrice = compareAt && compareAt > price ? compareAt : undefined
+  const referencePrice = promoPrice != null ? Math.max(basePrice, compareAt ?? 0) : compareAt
+  const oldPrice = referencePrice && referencePrice > price ? referencePrice : undefined
 
   const reviews = Number(row.review_count ?? 0)
   const rating = Number(row.rating ?? 0)
@@ -99,7 +99,6 @@ function mapProduct(row: any): PublicProduct {
     sku: row.sku ?? null,
     color: row.color ?? null,
     price,
-    pixPrice,
     oldPrice,
     image,
     image2,
@@ -119,7 +118,7 @@ function mapProduct(row: any): PublicProduct {
 }
 
 const PRODUCT_SELECT = `
-  id, slug, name, description, brand, sku, color, price, pix_price,
+  id, slug, name, description, brand, sku, color, price,
   promo_price, compare_at_price, stock, rating, review_count, is_featured,
   status, category_id,
   categories ( name, slug ),

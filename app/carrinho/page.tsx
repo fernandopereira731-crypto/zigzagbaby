@@ -10,7 +10,7 @@ import { getActiveProducts } from '@/lib/catalog-data'
 export const metadata: Metadata = {
   title: 'Meu Carrinho | Zig Zag Baby',
   description:
-    'Revise os itens do seu carrinho na Zig Zag Baby. Frete grátis acima de R$199, pagamento no PIX com desconto e entrega no mesmo dia em Curvelo.',
+    'Revise os itens do seu carrinho na Zig Zag Baby. Frete grátis acima de R$199, pagamento no PIX, dinheiro ou cartão e entrega no mesmo dia em Curvelo.',
 }
 
 export default async function CartPage() {
