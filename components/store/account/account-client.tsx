@@ -155,7 +155,8 @@ export function AccountClient() {
             onTrack={() => setPanel('tracking')}
             orders={orders}
             loading={ordersLoading}
-            error={ordersError}
+                  error={ordersError}
+                  onOrderClaimed={() => void loadAccount()}
           />
         )
       case 'favorites':

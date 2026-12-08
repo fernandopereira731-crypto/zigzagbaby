@@ -37,6 +37,7 @@ export type CartProduct = {
   image: string
   color: string
   size: string
+  variantId?: string | null
 }
 
 export type CartItem = {

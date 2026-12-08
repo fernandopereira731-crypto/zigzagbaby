@@ -55,17 +55,23 @@ function mapProduct(row: any): PublicProduct {
 
   const variantList = (row.product_variants ?? [])
     .filter((v: any) => Boolean(v.size))
-    .map((v: any) => ({ size: v.size as string, stock: Number(v.stock ?? 0) }))
+    .map((v: any) => ({
+      id: (v.id as string) ?? null,
+      size: v.size as string,
+      stock: Number(v.stock ?? 0),
+    }))
   const sizes = sortSizes(
     Array.from(new Set(variantList.map((v: any) => v.size))) as string[],
   )
   // Consolida estoque por tamanho (caso haja variações repetidas).
-  const variants = sizes.map((size) => ({
-    size,
-    stock: variantList
-      .filter((v: any) => v.size === size)
-      .reduce((sum: number, v: any) => sum + v.stock, 0),
-  }))
+  const variants = sizes.map((size) => {
+    const matches = variantList.filter((v: any) => v.size === size)
+    return {
+      id: matches.length === 1 ? (matches[0].id as string | null) : null,
+      size,
+      stock: matches.reduce((sum: number, v: any) => sum + v.stock, 0),
+    }
+  })
 
   const colors = String(row.color ?? '')
     .split(',')
@@ -118,7 +124,7 @@ const PRODUCT_SELECT = `
   status, category_id,
   categories ( name, slug ),
   product_images ( image_path, alt, sort_order ),
-  product_variants ( size, stock )
+  product_variants ( id, size, stock )
 `
 
 export async function getActiveProducts(limit = 8): Promise<PublicProduct[]> {

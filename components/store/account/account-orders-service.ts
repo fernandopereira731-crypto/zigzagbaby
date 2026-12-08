@@ -146,19 +146,22 @@ export async function fetchMyOrders(): Promise<Order[]> {
 }
 
 /**
- * Busca os pedidos reais de um cliente por e-mail.
- * Mantido apenas como fallback temporário (ex.: pedidos feitos como visitante).
+ * Vincula à conta logada um pedido feito sem login, usando o número do pedido
+ * e o código de vinculação mostrado na confirmação da compra.
  */
-export async function fetchCustomerOrders(email: string): Promise<Order[]> {
+export async function claimGuestOrder(
+  orderNumber: string,
+  claimCode: string,
+): Promise<{ ok: boolean; message: string }> {
   const supabase = createClient()
-  const { data, error } = await supabase.rpc('get_orders_by_email', {
-    p_email: email,
+  const { data, error } = await supabase.rpc('claim_guest_order', {
+    p_order_number: orderNumber.trim().replace(/^#/, ''),
+    p_claim_code: claimCode.trim(),
   })
 
-  if (error) {
-    console.log('[v0] Erro ao buscar pedidos da conta:', error.message)
-    throw new Error('Não foi possível carregar seus pedidos.')
+  if (error || !data) {
+    return { ok: false, message: 'Não foi possível vincular o pedido. Tente novamente.' }
   }
-
-  return mapRows((data ?? []) as RpcOrder[])
+  const result = data as { ok: boolean; message: string }
+  return { ok: Boolean(result.ok), message: result.message }
 }

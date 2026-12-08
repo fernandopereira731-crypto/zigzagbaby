@@ -21,6 +21,7 @@ import { formatBRL } from '@/lib/format'
 import { WhatsAppIcon } from '@/components/store/whatsapp-icon'
 import { useStore } from '@/components/store/store-context'
 import { statusLabels, WHATSAPP_URL, type Order } from './account-data'
+import { ClaimOrderForm } from './claim-order-form'
 import {
   ChildrenFields,
   toChildDraft,
@@ -234,11 +235,13 @@ export function OrdersPanel({
   orders,
   loading = false,
   error = null,
+  onOrderClaimed,
 }: {
   onTrack: () => void
   orders: Order[]
   loading?: boolean
   error?: string | null
+  onOrderClaimed?: () => void
 }) {
   return (
     <div>
@@ -246,6 +249,7 @@ export function OrdersPanel({
         title="Meus pedidos"
         description="Acompanhe suas compras e histórico de pedidos."
       />
+      <ClaimOrderForm onClaimed={onOrderClaimed} />
       {loading ? (
         <div className="flex flex-col gap-4">
           {[0, 1].map((i) => (

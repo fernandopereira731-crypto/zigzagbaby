@@ -5,7 +5,8 @@
 
 export type PublicGalleryItem = { src: string; alt: string; video?: boolean }
 
-export type PublicVariant = { size: string; stock: number }
+/** id só é preenchido quando existe exatamente uma variação para o tamanho. */
+export type PublicVariant = { id: string | null; size: string; stock: number }
 
 export type PublicProduct = {
   id: string

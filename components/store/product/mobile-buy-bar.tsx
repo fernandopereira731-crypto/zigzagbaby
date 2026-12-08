@@ -23,6 +23,7 @@ export function MobileBuyBar({ product }: { product: PublicProduct }) {
       image: product.image,
       color: product.colors[0] ?? 'Único',
       size: product.sizes[0] ?? 'Único',
+      variantId: product.variants.find((v) => v.size === product.sizes[0])?.id ?? null,
     })
   }
 

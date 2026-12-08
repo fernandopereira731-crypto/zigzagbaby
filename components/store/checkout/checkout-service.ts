@@ -21,6 +21,7 @@ export type CheckoutAddress = {
 
 export type CheckoutItemInput = {
   product_id: string
+  variant_id?: string | null
   size: string
   color: string
   quantity: number
@@ -35,6 +36,7 @@ export type CreateOrderInput = {
   giftWrap: boolean
   notes?: string
   couponCode?: string
+  idempotencyKey: string
 }
 
 export type CreateOrderResult = {
@@ -46,6 +48,9 @@ export type CreateOrderResult = {
   gift_fee: number
   total: number
   items_count: number
+  /** Só para pedidos sem login: código para vincular o pedido a uma conta depois. */
+  claim_code: string | null
+  replayed?: boolean
 }
 
 /**
@@ -54,17 +59,13 @@ export type CreateOrderResult = {
  * Toda a lógica sensível (validação de estoque, recálculo de preços com os
  * valores do banco, baixa de estoque atômica e cálculo de descontos) roda no
  * servidor dentro da função SECURITY DEFINER. O cliente apenas envia o que o
- * usuário escolheu — nunca preços.
+ * usuário escolheu — nunca preços. O dono do pedido vem da sessão (auth.uid())
+ * no servidor, e a chave de idempotência evita pedido duplicado em retentativas.
  */
 export async function createOrder(
   input: CreateOrderInput,
 ): Promise<CreateOrderResult> {
   const supabase = createClient()
-
-  // Vincula o pedido ao usuário logado (quando houver), para aparecer em Minha Conta.
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
 
   const { data, error } = await supabase.rpc('create_order', {
     p_customer: input.customer,
@@ -74,8 +75,8 @@ export async function createOrder(
     p_delivery_method: input.deliveryMethod,
     p_gift_wrap: input.giftWrap,
     p_notes: input.notes ?? null,
-    p_profile_id: user?.id ?? null,
     p_coupon_code: input.couponCode ?? null,
+    p_idempotency_key: input.idempotencyKey,
   })
 
   if (error) {

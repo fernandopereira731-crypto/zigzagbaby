@@ -107,6 +107,7 @@ function buildCartProduct(
     image: images[0]?.image_path ?? '/placeholder.svg',
     color,
     size: variant?.size ?? '',
+    variantId: (variant as { id?: string } | null)?.id ?? null,
   }
 }
 

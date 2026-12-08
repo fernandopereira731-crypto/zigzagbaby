@@ -67,6 +67,8 @@ export function ProductCard({ product }: { product: PublicProduct }) {
         image: product.image,
         color,
         size: size ?? product.sizes[0] ?? 'Único',
+        variantId:
+          product.variants.find((v) => v.size === (size ?? product.sizes[0]))?.id ?? null,
       },
       quantity,
     )

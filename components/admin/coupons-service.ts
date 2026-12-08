@@ -163,44 +163,44 @@ export async function validateCoupon(
     return { valid: false, message: 'Informe um código de cupom.' }
   }
 
-  const { data, error } = await supabase
-    .from('coupons')
-    .select('*')
-    .ilike('code', normalized)
-    .maybeSingle()
+  // Validação no servidor: o site não lê a tabela de cupons diretamente.
+  const { data, error } = await supabase.rpc('validate_coupon', {
+    p_code: normalized,
+    p_subtotal: subtotal,
+  })
 
-  if (error) {
+  if (error || !data) {
     return { valid: false, message: 'Não foi possível validar o cupom.' }
   }
-  if (!data) {
-    return { valid: false, message: 'Cupom inválido.' }
+
+  const result = data as {
+    valid: boolean
+    message: string
+    code?: string
+    discount_type?: string
+    discount_value?: number
+    min_order?: number
   }
 
-  const coupon = mapCoupon(data as CouponRow)
-
-  if (!coupon.isActive) {
-    return { valid: false, message: 'Este cupom não está mais ativo.' }
-  }
-  if (coupon.expiresAt && new Date(coupon.expiresAt) < new Date()) {
-    return { valid: false, message: 'Este cupom expirou.' }
-  }
-  if (coupon.maxUses != null && coupon.usedCount >= coupon.maxUses) {
-    return {
-      valid: false,
-      message: 'Este cupom atingiu o limite de utilizações.',
-    }
-  }
-  if (subtotal < coupon.minOrder) {
-    return {
-      valid: false,
-      message: `Pedido mínimo de ${coupon.minOrder.toLocaleString('pt-BR', {
-        style: 'currency',
-        currency: 'BRL',
-      })} para usar este cupom.`,
-    }
+  if (!result.valid || !result.code) {
+    return { valid: false, message: result.message || 'Cupom inválido.' }
   }
 
-  return { valid: true, message: 'Cupom aplicado!', coupon }
+  const coupon: Coupon = {
+    id: result.code,
+    code: result.code,
+    description: null,
+    discountType: result.discount_type === 'fixed' ? 'fixed' : 'percent',
+    discountValue: Number(result.discount_value ?? 0),
+    minOrder: Number(result.min_order ?? 0),
+    isActive: true,
+    expiresAt: null,
+    maxUses: null,
+    usedCount: 0,
+    createdAt: '',
+  }
+
+  return { valid: true, message: result.message, coupon }
 }
 
 /** Calcula o valor de desconto para um cupom dado o subtotal. */

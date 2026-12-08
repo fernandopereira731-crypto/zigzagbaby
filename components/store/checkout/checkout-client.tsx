@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Image from 'next/image'
 import Link from 'next/link'
 import {
@@ -191,6 +191,9 @@ export function CheckoutClient() {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [confirmed, setConfirmed] = useState<CreateOrderResult | null>(null)
+  // A mesma tentativa de compra reutiliza a chave; mudar o pedido gera uma nova.
+  const orderAttemptRef = useRef<{ signature: string; key: string } | null>(null)
+  const submittingRef = useRef(false)
   const [prefill, setPrefill] = useState<Prefill | null>(null)
 
   // Pré-preenche os dados quando a cliente está logada (perfil + endereço padrão).
@@ -330,23 +333,41 @@ export function CheckoutClient() {
       return
     }
 
+    if (submittingRef.current) return
+    submittingRef.current = true
+
+    const items = cartItems.map((item) => ({
+      product_id: item.product.id,
+      variant_id: item.product.variantId ?? null,
+      size: item.product.size,
+      color: item.product.color,
+      quantity: item.quantity,
+    }))
+    const signature = JSON.stringify({
+      items,
+      payment,
+      delivery,
+      coupon: appliedCoupon ?? null,
+      email: customer.email,
+    })
+    if (orderAttemptRef.current?.signature !== signature) {
+      orderAttemptRef.current = { signature, key: crypto.randomUUID() }
+    }
+
     setSubmitting(true)
     try {
       const result = await createOrder({
         customer,
         address,
-        items: cartItems.map((item) => ({
-          product_id: item.product.id,
-          size: item.product.size,
-          color: item.product.color,
-          quantity: item.quantity,
-        })),
+        items,
         paymentMethod: payment,
         deliveryMethod: delivery,
         giftWrap: false,
         notes: value('notes') || undefined,
         couponCode: appliedCoupon ?? undefined,
+        idempotencyKey: orderAttemptRef.current.key,
       })
+      orderAttemptRef.current = null
 
       // Limpa o carrinho após o pedido ser gravado com sucesso.
       cartItems.forEach((item) => removeFromCart(item.product.id))
@@ -360,6 +381,7 @@ export function CheckoutClient() {
           : 'Não foi possível concluir o pedido. Tente novamente.',
       )
     } finally {
+      submittingRef.current = false
       setSubmitting(false)
     }
   }
@@ -409,6 +431,23 @@ export function CheckoutClient() {
                 {formatBRL(confirmed.total)}
               </span>
             </div>
+            {confirmed.claim_code && (
+              <>
+                <hr className="my-3 border-border" />
+                <div className="flex items-center justify-between">
+                  <span className="text-sm text-muted-foreground">
+                    Código do pedido
+                  </span>
+                  <span className="font-mono text-sm font-bold tracking-widest text-foreground">
+                    {confirmed.claim_code}
+                  </span>
+                </div>
+                <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+                  Guarde este código. Se criar uma conta depois, use o número
+                  e o código em Minha Conta para ver este pedido lá.
+                </p>
+              </>
+            )}
           </div>
 
           <div className="mt-6 flex flex-col gap-3">

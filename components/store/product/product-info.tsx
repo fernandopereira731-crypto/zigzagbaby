@@ -84,6 +84,8 @@ export function ProductInfo({
       image: product.image,
       color,
       size: size ?? product.sizes[0] ?? 'Único',
+      variantId:
+        product.variants.find((v) => v.size === (size ?? product.sizes[0]))?.id ?? null,
     })
     setAddedModalOpen(true)
   }
