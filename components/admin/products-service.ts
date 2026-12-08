@@ -62,10 +62,20 @@ export type ProductFormValues = {
   dimensions: string
 }
 
+/** Estoque lido ao abrir o produto; usado para não sobrescrever vendas feitas durante a edição. */
+export type StockBaseline = {
+  stock: number
+  sizeStock: Record<string, number>
+}
+
 export type ProductDetail = ProductFormValues & {
   id: string
   photos: UploadedPhoto[]
+  stockBaseline: StockBaseline
 }
+
+const STOCK_CONFLICT_MESSAGE =
+  'O estoque deste produto mudou enquanto você editava (provavelmente houve uma venda). Nada foi alterado no estoque. Volte, abra o produto de novo e confira os números antes de salvar.'
 
 const BUCKET = 'product-images'
 
@@ -308,6 +318,7 @@ export async function getProduct(id: string): Promise<ProductDetail> {
       return raw != null ? Number(raw) : 0
     })(),
     stock: p.stock ?? 0,
+    stockBaseline: { stock: p.stock ?? 0, sizeStock: { ...sizeStock } },
     lowStockThreshold: Number(p.low_stock_threshold) || 5,
     status: (p.status as ProductStatus) ?? 'ativo',
     sku: p.sku ?? '',
@@ -360,10 +371,15 @@ function sizeStockOf(values: ProductFormValues, size: string): number {
  * Sincroniza as variações (uma por tamanho) sem apagar as existentes:
  * atualiza o estoque dos tamanhos mantidos, cria os novos e remove só os
  * tamanhos desmarcados. Assim o vínculo dos pedidos com a variação é mantido.
+ *
+ * Com `baseline` (edição), o estoque de um tamanho só é gravado se o admin
+ * mudou o número, e só se o banco ainda tiver o valor lido ao abrir o produto.
+ * Se uma venda baixou o estoque nesse meio-tempo, nada é sobrescrito.
  */
 async function replaceVariants(
   productId: string,
   values: ProductFormValues,
+  baseline?: StockBaseline,
 ) {
   const supabase = client()
   const { data: existing, error: readError } = await supabase
@@ -382,11 +398,25 @@ async function replaceVariants(
 
   for (const size of values.sizes) {
     const id = bySize.get(size)
-    const row = { color: values.color || null, size, stock: sizeStockOf(values, size) }
-    const { error } = id
-      ? await supabase.from('product_variants').update(row).eq('id', id)
-      : await supabase.from('product_variants').insert({ ...row, product_id: productId })
+    const stock = sizeStockOf(values, size)
+    if (!id) {
+      const { error } = await supabase
+        .from('product_variants')
+        .insert({ color: values.color || null, size, stock, product_id: productId })
+      if (error) throw new Error(error.message)
+      continue
+    }
+
+    const before = baseline?.sizeStock[size]
+    const stockChanged = before === undefined || before !== stock
+    const row: Record<string, unknown> = { color: values.color || null, size }
+    if (stockChanged) row.stock = stock
+
+    let query = supabase.from('product_variants').update(row).eq('id', id)
+    if (stockChanged && before !== undefined) query = query.eq('stock', before)
+    const { data, error } = await query.select('id')
     if (error) throw new Error(error.message)
+    if (!data || data.length === 0) throw new Error(STOCK_CONFLICT_MESSAGE)
   }
 
   if (toDelete.length > 0) {
@@ -453,17 +483,26 @@ export async function updateProduct(
   id: string,
   values: ProductFormValues,
   photos: UploadedPhoto[],
+  baseline?: StockBaseline,
 ): Promise<void> {
   const supabase = client()
-  const { error } = await supabase
-    .from('products')
-    .update(buildProductRow(values))
-    .eq('id', id)
+
+  // Variações primeiro: um conflito de estoque interrompe antes de mexer no resto.
+  await replaceVariants(id, values, baseline)
+
+  const row: Record<string, unknown> = buildProductRow(values)
+  const hasSizes = values.sizes.length > 0
+  const stockChanged = !baseline || baseline.stock !== row.stock
+  if (!hasSizes && !stockChanged) delete row.stock
+
+  let query = supabase.from('products').update(row).eq('id', id)
+  if (!hasSizes && stockChanged && baseline) query = query.eq('stock', baseline.stock)
+  const { data, error } = await query.select('id')
   if (error) throw new Error(error.message)
+  if (!data || data.length === 0) throw new Error(STOCK_CONFLICT_MESSAGE)
 
   const urls = await uploadPhotos(id, photos)
   await replaceImages(id, urls)
-  await replaceVariants(id, values)
   await saveCost(id, values.costPrice)
 }
 

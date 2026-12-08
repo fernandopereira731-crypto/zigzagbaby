@@ -72,6 +72,7 @@ must_fail 003_close_public_coupon_read.sql "já está aplicada"
 must_fail 002_rollback.sql "Execute antes o 003_rollback.sql"
 run 004_security_tests.sql
 bash "$DIR/005_concurrency_tests.sh"
+run 006_financial_tests.sql
 
 step "4. Reversão completa"
 run 003_rollback.sql
@@ -84,6 +85,7 @@ run 002_security_hardening.sql
 run 003_close_public_coupon_read.sql
 run 004_security_tests.sql
 bash "$DIR/005_concurrency_tests.sh"
+run 006_financial_tests.sql
 
 step "6. Recuperação emergencial e saída dela"
 run 003_rollback.sql

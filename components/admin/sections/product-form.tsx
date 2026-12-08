@@ -22,6 +22,7 @@ import {
   computeMargin,
   type AdminCategory,
   type ProductFormValues,
+  type StockBaseline,
 } from '../products-service'
 import { formatBRL } from '@/lib/format'
 
@@ -69,6 +70,7 @@ export function ProductForm({
   const [values, setValues] = useState<ProductFormValues>(emptyValues)
   const [photos, setPhotos] = useState<UploadedPhoto[]>([])
   const [initialPhotos, setInitialPhotos] = useState<UploadedPhoto[]>([])
+  const [stockBaseline, setStockBaseline] = useState<StockBaseline | null>(null)
   const [categories, setCategories] = useState<AdminCategory[]>([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -86,8 +88,14 @@ export function ProductForm({
         if (editingId) {
           const detail = await getProduct(editingId)
           if (!active) return
-          const { id: _id, photos: loadedPhotos, ...formValues } = detail
+          const {
+            id: _id,
+            photos: loadedPhotos,
+            stockBaseline: loadedBaseline,
+            ...formValues
+          } = detail
           setValues(formValues)
+          setStockBaseline(loadedBaseline)
           setInitialPhotos(loadedPhotos)
           setPhotos(loadedPhotos)
         }
@@ -146,7 +154,7 @@ export function ProductForm({
     setError(null)
     try {
       if (isEditing && editingId) {
-        await updateProduct(editingId, values, photos)
+        await updateProduct(editingId, values, photos, stockBaseline ?? undefined)
       } else {
         await createProduct(values, photos)
       }
