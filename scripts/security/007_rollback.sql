@@ -3,7 +3,8 @@
 -- -----------------------------------------------------------------------------
 -- NÃO EXECUTAR EM PRODUÇÃO SEM AUTORIZAÇÃO EXPRESSA.
 --
--- Restaura public.claim_guest_order exatamente como definida na 002.
+-- Restaura public.claim_guest_order exatamente como está no banco antes da 007
+-- (lógica da 002, sem os comentários internos; md5(prosrc) = 82d664af...).
 -- Nomes já copiados para profiles.full_name são mantidos (dado do cliente).
 -- Não toca no segredo de vinculação nem em pedidos.
 -- =============================================================================
@@ -28,10 +29,8 @@ begin
     return jsonb_build_object('ok', false, 'message', 'Entre na sua conta para vincular o pedido.');
   end if;
 
-  -- Limpeza: tentativas com mais de 7 dias não servem para nenhum limite.
   delete from zz_private.order_claim_attempts a where a.created_at < now() - interval '7 days';
 
-  -- Ordem fixa (usuário, depois pedido): sem ciclo de espera.
   perform pg_advisory_xact_lock(hashtextextended('zz_claim_user:' || v_uid::text, 0));
   perform pg_advisory_xact_lock(hashtextextended('zz_claim_order:' || v_ref, 0));
 
@@ -57,7 +56,6 @@ begin
    for update of o, q;
 
   if not found then
-    -- Retorna (não lança) para que a tentativa falha fique registrada.
     insert into zz_private.order_claim_attempts (user_id, order_ref) values (v_uid, v_ref);
     return jsonb_build_object('ok', false, 'message', 'Número do pedido ou código de vinculação incorreto.');
   end if;
