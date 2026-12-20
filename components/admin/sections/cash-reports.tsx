@@ -3,7 +3,13 @@
 import { useMemo, useState } from 'react'
 import useSWR from 'swr'
 import { Loader2, CalendarRange } from 'lucide-react'
-import { formatBRL } from '@/lib/format'
+import {
+  formatBRL,
+  formatDateOnly,
+  formatStoreDateTime,
+  storeDayStartIso,
+  storeDayEndIso,
+} from '@/lib/format'
 import { Panel, Field, TextInput, StatusBadge } from '../ui'
 import {
   listRegisters,
@@ -16,11 +22,8 @@ import {
   type CashRegister,
 } from '../cash-service'
 
-function fmtDate(iso: string) {
-  return new Date(iso).toLocaleDateString('pt-BR')
-}
 function fmtDateTime(iso: string) {
-  return new Date(iso).toLocaleString('pt-BR', {
+  return formatStoreDateTime(iso, {
     day: '2-digit',
     month: '2-digit',
     hour: '2-digit',
@@ -35,8 +38,8 @@ export function CashReports() {
   // Converte as datas do filtro para ISO (início e fim do dia).
   const filters = useMemo(() => {
     const f: { from?: string; to?: string } = {}
-    if (from) f.from = new Date(from + 'T00:00:00').toISOString()
-    if (to) f.to = new Date(to + 'T23:59:59').toISOString()
+    if (from) f.from = storeDayStartIso(from)
+    if (to) f.to = storeDayEndIso(to)
     return f
   }, [from, to])
 
@@ -137,7 +140,7 @@ function DailyBalanceReport({
               {(data ?? []).map((d) => (
                 <tr key={d.day}>
                   <td className="px-5 py-2.5 font-medium text-foreground">
-                    {fmtDate(d.day)}
+                    {formatDateOnly(d.day)}
                   </td>
                   <td className="px-5 py-2.5 text-emerald-600">
                     {formatBRL(d.totalIn)}

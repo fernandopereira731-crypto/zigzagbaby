@@ -44,6 +44,11 @@ import {
   calcCouponDiscount,
   type Coupon,
 } from '@/components/admin/coupons-service'
+import {
+  savePendingCoupon,
+  readPendingCoupon,
+  clearPendingCoupon,
+} from '@/lib/coupon-handoff'
 import { fetchProfile, fetchAddresses } from '../account/account-service'
 
 type Prefill = {
@@ -290,8 +295,8 @@ export function CheckoutClient() {
   const total = subtotal - discount + deliveryFee
   const finalTotal = total
 
-  const applyCoupon = async () => {
-    const code = couponInput.trim().toUpperCase()
+  const applyCoupon = async (codeOverride?: string) => {
+    const code = (codeOverride ?? couponInput).trim().toUpperCase()
     if (!code || applyingCoupon) return
     setApplyingCoupon(true)
     setCouponError('')
@@ -300,9 +305,16 @@ export function CheckoutClient() {
       if (result.valid && result.coupon) {
         setAppliedCouponData(result.coupon)
         setCouponError('')
+        savePendingCoupon(result.coupon.code)
       } else {
         setAppliedCouponData(null)
-        setCouponError(result.message)
+        setCouponInput(code)
+        setCouponError(
+          codeOverride
+            ? `O cupom ${code} do carrinho não pôde ser mantido: ${result.message}`
+            : result.message,
+        )
+        clearPendingCoupon()
       }
     } catch {
       setAppliedCouponData(null)
@@ -312,7 +324,19 @@ export function CheckoutClient() {
     }
   }
 
+  // Revalida, uma única vez, o código aplicado no carrinho.
+  const pendingCouponCheckedRef = useRef(false)
+  useEffect(() => {
+    if (!ready || pendingCouponCheckedRef.current) return
+    if (cartItems.length === 0) return
+    pendingCouponCheckedRef.current = true
+    const pending = readPendingCoupon()
+    if (pending) void applyCoupon(pending)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, cartItems.length])
+
   const removeCoupon = () => {
+    clearPendingCoupon()
     setAppliedCouponData(null)
     setCouponInput('')
     setCouponError('')
@@ -629,7 +653,7 @@ export function CheckoutClient() {
             />
             <button
               type="button"
-              onClick={applyCoupon}
+              onClick={() => applyCoupon()}
               disabled={applyingCoupon || !couponInput.trim()}
               className="inline-flex items-center justify-center rounded-xl bg-primary px-4 py-2.5 text-sm font-bold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
             >

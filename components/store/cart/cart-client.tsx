@@ -25,6 +25,7 @@ import {
   calcCouponDiscount,
   type Coupon,
 } from '@/components/admin/coupons-service'
+import { savePendingCoupon, clearPendingCoupon } from '@/lib/coupon-handoff'
 
 type DisplayItem = {
   id: string
@@ -83,9 +84,11 @@ export function CartClient() {
       if (result.valid && result.coupon) {
         setAppliedCouponData(result.coupon)
         setCouponError('')
+        savePendingCoupon(result.coupon.code)
       } else {
         setAppliedCouponData(null)
         setCouponError(result.message)
+        clearPendingCoupon()
       }
     } catch {
       setAppliedCouponData(null)
@@ -96,6 +99,7 @@ export function CartClient() {
   }
 
   const removeCoupon = () => {
+    clearPendingCoupon()
     setAppliedCouponData(null)
     setCouponInput('')
     setCouponError('')

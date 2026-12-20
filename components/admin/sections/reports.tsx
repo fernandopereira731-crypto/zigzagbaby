@@ -28,7 +28,7 @@ import {
   ChartTooltip,
   ChartTooltipContent,
 } from '@/components/ui/chart'
-import { formatBRL } from '@/lib/format'
+import { formatBRL, storeDayKey } from '@/lib/format'
 import { Panel, GhostButton } from '../ui'
 import {
   getReports,
@@ -139,7 +139,7 @@ export function Reports() {
     rows.push(['Categoria', 'Faturamento'])
     data.by_category.forEach((r) => rows.push([r.name, r.revenue]))
     downloadCsv(
-      `relatorio-${days}dias-${new Date().toISOString().slice(0, 10)}.csv`,
+      `relatorio-${days}dias-${storeDayKey()}.csv`,
       ['Relatório', 'Valor', 'Extra'],
       rows,
     )

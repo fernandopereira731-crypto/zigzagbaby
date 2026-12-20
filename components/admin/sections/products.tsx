@@ -19,7 +19,7 @@ import {
   Flame,
 } from 'lucide-react'
 import * as XLSX from 'xlsx'
-import { formatBRL } from '@/lib/format'
+import { formatBRL, storeDayKey } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { brands, allSizes, productStatusLabels } from '../admin-data'
 import {
@@ -124,7 +124,7 @@ export function Products() {
     const worksheet = XLSX.utils.json_to_sheet(rows)
     const workbook = XLSX.utils.book_new()
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Produtos')
-    const today = new Date().toISOString().slice(0, 10)
+    const today = storeDayKey()
     XLSX.writeFile(workbook, `produtos-${today}.xlsx`)
   }
 

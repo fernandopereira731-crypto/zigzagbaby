@@ -233,7 +233,10 @@ export type OrderProductVariant = {
 export type OrderProductOption = {
   id: string
   name: string
+  /** Preço de venda efetivo: coalesce(promo_price, price), igual à loja. */
   price: number
+  /** Preço original, presente só quando há promoção menor que ele. */
+  originalPrice: number | null
   stock: number
   image: string | null
   variants: OrderProductVariant[]
@@ -245,7 +248,7 @@ export async function listOrderProducts(): Promise<OrderProductOption[]> {
   const { data, error } = await supabase
     .from('products')
     .select(
-      `id, name, price, stock, is_active,
+      `id, name, price, promo_price, stock, is_active,
        product_images ( image_path, sort_order ),
        product_variants ( id, color, size, stock )`,
     )
@@ -257,10 +260,14 @@ export async function listOrderProducts(): Promise<OrderProductOption[]> {
     const images = (p.product_images ?? [])
       .slice()
       .sort((a: any, b: any) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+    const base = Number(p.price) || 0
+    const promo = p.promo_price != null ? Number(p.promo_price) : null
+    const effective = promo != null ? promo : base
     return {
       id: p.id,
       name: p.name,
-      price: Number(p.price) || 0,
+      price: effective,
+      originalPrice: promo != null && promo < base ? base : null,
       stock: Number(p.stock) || 0,
       image: images[0]?.image_path ?? null,
       variants: (p.product_variants ?? []).map((v: any) => ({

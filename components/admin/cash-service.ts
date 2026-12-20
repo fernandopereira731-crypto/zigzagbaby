@@ -1,4 +1,5 @@
 import { getSupabaseBrowserClient } from './auth/supabase-client'
+import { storeDayKey } from '@/lib/format'
 
 /* ============================================================
  * Tipos
@@ -794,7 +795,7 @@ export async function getDailyBalance(
 
   const map = new Map<string, DailyBalance>()
   for (const m of data ?? []) {
-    const day = String(m.created_at).slice(0, 10)
+    const day = storeDayKey(String(m.created_at))
     const cur =
       map.get(day) ?? ({ day, totalIn: 0, totalOut: 0, net: 0 } as DailyBalance)
     if (m.direction === 'in') cur.totalIn += Number(m.amount)

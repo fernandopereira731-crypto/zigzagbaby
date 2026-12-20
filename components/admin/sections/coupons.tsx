@@ -10,7 +10,7 @@ import {
   Check,
   Loader2,
 } from 'lucide-react'
-import { formatBRL } from '@/lib/format'
+import { formatBRL, formatStoreDate, storeDayKey, storeDayEndIso } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import {
   listCoupons,
@@ -36,7 +36,7 @@ import {
 
 function formatDate(value: string | null): string {
   if (!value) return 'Sem validade'
-  return new Date(value).toLocaleDateString('pt-BR')
+  return formatStoreDate(value)
 }
 
 export function Coupons() {
@@ -325,7 +325,7 @@ function CouponForm({
     coupon?.minOrder ?? null,
   )
   const [expiresAt, setExpiresAt] = useState(
-    coupon?.expiresAt ? coupon.expiresAt.slice(0, 10) : '',
+    coupon?.expiresAt ? storeDayKey(coupon.expiresAt) : '',
   )
   const [maxUses, setMaxUses] = useState(
     coupon?.maxUses != null ? String(coupon.maxUses) : '',
@@ -359,7 +359,7 @@ function CouponForm({
       discountValue: value,
       minOrder: minOrder ?? 0,
       isActive,
-      expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
+      expiresAt: expiresAt ? storeDayEndIso(expiresAt) : null,
       maxUses: maxUses.trim() ? Number(maxUses) : null,
     }
 

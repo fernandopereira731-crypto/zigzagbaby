@@ -16,7 +16,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { formatBRL } from '@/lib/format'
+import { formatBRL, formatDateOnly } from '@/lib/format'
 import {
   CHILDREN_HINT,
   formatChildAge,
@@ -428,9 +428,7 @@ function CustomerDetail({
                           </p>
                           <p className="text-xs text-muted-foreground">
                             {child.birthDate
-                              ? new Date(child.birthDate).toLocaleDateString(
-                                  'pt-BR',
-                                )
+                              ? formatDateOnly(child.birthDate)
                               : ''}
                             {child.birthDate && ' · '}
                             {formatChildAge(child.birthDate)}

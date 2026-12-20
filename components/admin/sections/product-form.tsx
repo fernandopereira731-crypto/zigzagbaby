@@ -120,7 +120,23 @@ export function ProductForm({
     value: ProductFormValues[K],
   ) => setValues((prev) => ({ ...prev, [key]: value }))
 
+  const sizeOptions = useMemo(
+    () => [...allSizes, ...values.sizes.filter((s) => !allSizes.includes(s))],
+    [values.sizes],
+  )
+
   function toggleSize(size: string) {
+    const removing = values.sizes.includes(size)
+    const stockLeft = values.sizeStock[size] || 0
+    if (
+      removing &&
+      stockLeft > 0 &&
+      !window.confirm(
+        `O tamanho ${size} ainda tem ${stockLeft} unidade(s) em estoque. Ao salvar, essa variação será removida. Deseja continuar?`,
+      )
+    ) {
+      return
+    }
     setValues((prev) => ({
       ...prev,
       sizes: prev.sizes.includes(size)
@@ -293,7 +309,7 @@ export function ProductForm({
               hint="Com tamanhos marcados, o estoque é informado por tamanho."
             >
               <div className="flex flex-wrap gap-2">
-                {allSizes.map((size) => (
+                {sizeOptions.map((size) => (
                   <label
                     key={size}
                     className="flex cursor-pointer items-center gap-2 rounded-full border border-input px-3 py-1.5 text-sm font-medium text-foreground transition-colors has-[:checked]:border-primary has-[:checked]:bg-primary/10 has-[:checked]:text-primary"
@@ -380,7 +396,7 @@ export function ProductForm({
                 <legend className="mb-1 text-sm font-medium text-foreground">
                   Estoque por tamanho
                 </legend>
-                {allSizes
+                {sizeOptions
                   .filter((size) => values.sizes.includes(size))
                   .map((size) => (
                     <label key={size} className="flex items-center justify-between gap-3 text-sm">

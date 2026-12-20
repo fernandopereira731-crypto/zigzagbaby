@@ -29,7 +29,11 @@ type CustomerOption = {
   email: string | null
 }
 
-type DraftItem = ManualOrderItemInput & { maxStock: number; key: string }
+type DraftItem = ManualOrderItemInput & {
+  maxStock: number
+  key: string
+  originalPrice: number | null
+}
 
 const PAYMENT_OPTIONS = [
   { value: 'pix', label: 'PIX' },
@@ -147,6 +151,7 @@ export function NewOrderModal({
         quantity: 1,
         imagePath: selectedProduct.image,
         maxStock,
+        originalPrice: selectedProduct.originalPrice,
       },
     ])
     setProductToAdd('')
@@ -187,7 +192,7 @@ export function NewOrderModal({
         customerName: selectedCustomer.name,
         customerPhone: selectedCustomer.phone,
         customerEmail: selectedCustomer.email,
-        items: items.map(({ key, maxStock, ...rest }) => rest),
+        items: items.map(({ key, maxStock, originalPrice, ...rest }) => rest),
         discount,
         shipping,
         paymentMethod,
@@ -288,6 +293,9 @@ export function NewOrderModal({
                     {products.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name} — {formatBRL(p.price)}
+                        {p.originalPrice != null
+                          ? ` (de ${formatBRL(p.originalPrice)})`
+                          : ''}
                       </option>
                     ))}
                   </Select>
@@ -336,7 +344,17 @@ export function NewOrderModal({
                         <p className="text-xs text-muted-foreground">
                           {[it.color, it.size].filter(Boolean).join(' / ') ||
                             'Padrão'}{' '}
-                          · {formatBRL(it.unitPrice)} · máx {it.maxStock}
+                          ·{' '}
+                          {it.originalPrice != null ? (
+                            <>
+                              <s className="mr-1">
+                                <span className="sr-only">Preço original: </span>
+                                {formatBRL(it.originalPrice)}
+                              </s>
+                              <span className="sr-only">Preço promocional: </span>
+                            </>
+                          ) : null}
+                          {formatBRL(it.unitPrice)} · máx {it.maxStock}
                         </p>
                       </div>
                       <input
