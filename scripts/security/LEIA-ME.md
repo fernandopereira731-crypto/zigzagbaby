@@ -190,7 +190,7 @@ Esses pedidos não têm código de vinculação, e a busca por e-mail continua d
 
 ## Etapa 1 - migração 009 (permissões por papel e limites de valores)
 
-Status: em andamento. Banco de testes `pzasadzmutvzclwfugvd`, branch `v0/security-hardening`. A 010 (caixa) e as correções de tela NÃO fazem parte desta etapa.
+Status: em andamento, pausada (ver "Ponto de parada da 009" abaixo). Aplicada só no banco de testes `pzasadzmutvzclwfugvd`, com os 101 testes aprovados. Não aplicada em produção. Branch `v0/security-hardening`. A 010 (caixa) e as correções de tela NÃO fazem parte desta etapa.
 
 Auditoria (já concluída, não repetir):
 - `is_admin()` = qualquer perfil ativo, sem olhar o papel. Papéis existentes hoje: só `owner` e `staff`.
@@ -208,7 +208,7 @@ Decisões aprovadas:
 - Exclusão de pedido: só owner, e nunca de pedido pago ou vinculado ao caixa.
 - Limites: sem NaN/Infinity, 0 a 99.999.999,99; cupom percentual até 100%; diferença do fechamento de caixa pode ser negativa.
 
-Revisão dos arquivos (escrita, ainda NÃO aplicada; testes ainda não executados):
+Revisão dos arquivos (aplicada só no banco de testes; testes executados e aprovados, ver "Ponto de parada da 009"):
 - `009_role_permissions.sql`, `009_rollback.sql`, `009_role_tests.sql` (transação com ROLLBACK no final).
 - Pedidos: políticas de INSERT/SELECT/UPDATE da 002 mantidas. Gatilho `zz_guard_order_update`:
   - para todos os perfis logados: pedido vinculado ao caixa não muda valores nem pagamento; pedido pago não muda valores nem forma de pagamento; só a owner estorna pagamento;
@@ -226,6 +226,45 @@ Obrigatório antes da aprovação final de segurança (fora da 009):
 - Formulário de produtos: não enviar nem exibir custo para quem não é owner (hoje grava em `product_costs`, o que passará a falhar para admin).
 - Tela de pedido manual: trocar a busca de clientes do staff para `staff_search_customers`, e o botão de pagamento para `staff_register_payment`.
 - Revisar leitura de `addresses` e `children_profiles` pelo staff.
+
+### Ponto de parada da 009 (25/12/2026)
+
+Nada foi aplicado em produção. Nada foi publicado, não houve merge e não há PR aberto. A 010 não foi iniciada.
+
+**Estado da migração:**
+- `009_role_permissions.sql` está aplicada **apenas** no banco de testes `pzasadzmutvzclwfugvd`. O script de testes só roda se as funções da 009 (`staff_register_payment`, `is_manager`) existirem, e ele rodou.
+- `009_rollback.sql` está escrito, mas **não foi executado** em nenhum banco.
+- Ainda não foi confirmado que a versão aplicada no banco de testes é idêntica ao arquivo atual do branch (ver próximos passos).
+
+**Resultado dos testes (`009_role_tests.sql`, banco de testes):**
+- **APROVADO: 101 de 101 testes OK, 0 falhas, 0 testes pulados.**
+- Grupos: valores (V1–V3), visitante não logado (X1–X10), funcionário inativo (I1–I9), cliente (C1–C9), staff (S0–S23), admin (A1–A19), owner (O1–O15) e servidor/chave de serviço (R0–R11).
+- Só registros fictícios criados pelo próprio script: owner, admin, staff ativo, staff inativo e cliente, além de produtos, custos, pedidos, itens, caixa e movimentação. Ids `00000000-0009-…`, e-mails `t009-…@zz-test.invalid`, códigos `T009-…` e `t009-…`. Nenhum funcionário existente teve o papel alterado. O script para antes de começar se já existir algum desses ids ou o schema `zz_t009`.
+- Todo UPDATE e DELETE filtra pelos ids ou códigos fictícios. Depois das tentativas bloqueadas, o script confere se os registros fictícios continuam intactos.
+- Cada erro esperado é conferido pelo SQLSTATE **e** pela mensagem (por exemplo `42501` com a mensagem do gatilho certo, `23505` no pagamento duplicado, `22023` na forma de pagamento inválida, `23514` na constraint de valores, `P0001` nas RPCs gerenciais). Comando aceito, outro código ou outra causa contam como falha. Bloqueios por RLS exigem 0 linhas afetadas ou visíveis.
+- O resultado só sai APROVADO se exatamente 101 testes forem registrados. Tudo roda numa única transação, e o relatório final é emitido como erro, o que desfaz a transação inteira em qualquer resultado.
+
+**Confirmação de limpeza (consulta somente leitura, logo depois da execução):** 0 registros fictícios em `auth.users`, `admin_profiles`, `profiles`, `orders`, `products`, `cash_registers` e `zz_order_payment_log`, e o schema `zz_t009` não existe. Como em todo teste transacional, as sequências podem ter avançado.
+
+**Commits da 009 no branch `v0/security-hardening`:**
+
+| Commit | Descrição |
+|---|---|
+| `16942b6` | Cria a 009: permissões por papel e limites de valores, com rollback |
+| `da421bc` | Revisão: RPC de pagamento do staff, busca de clientes, travas de exclusão e de custos, primeiros testes |
+| `bb7aa1b` | Novo recebimento após estorno, com histórico; reaproveita o log de pagamentos preservado na reaplicação |
+| `68780f8` | Reforço das travas de pedidos e pagamentos |
+| `693c7a8` | Testes: remove a coluna inexistente `order_items.total_price` |
+| `7cd16e1` | Testes reescritos: só registros fictícios, inativo e visitante, SQLSTATE e mensagem, nenhum teste pulado |
+
+**Próximos passos (cada um depende de autorização):**
+1. **Comparação dos hashes:** conferir que o `009_role_permissions.sql` aplicado no banco de testes é o mesmo do branch (hash do arquivo e das definições das funções, políticas e gatilhos no banco).
+2. **Rollback e reaplicação:** rodar `009_rollback.sql` no banco de testes, comparar com o estado anterior à 009, reaplicar a 009 e rodar de novo os 101 testes. Inclui conferir a preservação de `zz_order_payment_log` com registros.
+3. **Concorrência (ainda não testada):** pagamentos simultâneos no mesmo pedido pela `staff_register_payment`, estorno e novo recebimento ao mesmo tempo, mudança de status concorrente e exclusão disputando com pagamento. Os testes atuais são todos sequenciais numa única sessão.
+4. **Permissões na interface:** formulário de produtos sem custo para quem não é owner, pedido manual usando `staff_search_customers` e `staff_register_payment`, e mensagens claras quando o banco recusar uma ação. Sem isso, admin e staff vão ver erros ao usar telas que hoje gravam direto.
+5. **APIs de clientes:** corrigir `app/api/admin/create-customer` (sessão de painel ativa e validação no servidor antes da chave de serviço) e `app/api/admin/delete-customer` (owner ativo antes da chave de serviço).
+
+**Pendências que continuam valendo:** testes pelo navegador (loja e painel) não realizados; revisão de `addresses` e `children_profiles` pelo staff; a 009 não deve ir para produção antes dos passos 1 a 5, do backup validado e de autorização expressa.
 
 ## Pendências futuras (fora deste escopo)
 
