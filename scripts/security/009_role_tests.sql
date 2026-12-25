@@ -93,8 +93,8 @@ begin
   end;
 
   begin
-    insert into public.order_items (order_id, product_name, quantity, unit_price, total_price)
-    values (current_setting('zz.t_pedido2')::uuid, 'teste', 1, 1, 1);
+    insert into public.order_items (order_id, product_name, quantity, unit_price)
+    values (current_setting('zz.t_pedido2')::uuid, 'teste', 1, 1);
     raise exception 'FALHOU S2c';
   exception when others then
     if sqlerrm like 'FALHOU%' then raise; end if;
@@ -303,8 +303,8 @@ begin
   end if;
 
   begin
-    insert into public.order_items (order_id, product_name, quantity, unit_price, total_price)
-    values (v_pedido, 'teste', 1, 1, 1);
+    insert into public.order_items (order_id, product_name, quantity, unit_price)
+    values (v_pedido, 'teste', 1, 1);
     raise exception 'FALHOU A15';
   exception when others then
     if sqlerrm like 'FALHOU%' then raise; end if;
