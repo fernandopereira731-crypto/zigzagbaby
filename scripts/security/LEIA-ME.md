@@ -188,6 +188,26 @@ Esses pedidos não têm código de vinculação, e a busca por e-mail continua d
 - As sequências avançam durante os testes transacionais (só afeta o banco isolado).
 - O plano gratuito não tem backup baixável. Sem o backup manual validado, não há como voltar os dados.
 
+## Etapa 1 - migração 009 (permissões por papel e limites de valores)
+
+Status: em andamento. Banco de testes `pzasadzmutvzclwfugvd`, branch `v0/security-hardening`. A 010 (caixa) e as correções de tela NÃO fazem parte desta etapa.
+
+Auditoria (já concluída, não repetir):
+- `is_admin()` = qualquer perfil ativo, sem olhar o papel. Papéis existentes hoje: só `owner` e `staff`.
+- Políticas com `is_admin()`: products, product_variants, product_images, categories (ALL); product_costs (CRUD); coupons (CRUD); orders e order_items (CRUD); store_settings (ALL); admin_profiles (SELECT); profiles, addresses, children_profiles, product_reviews (leitura do painel).
+- RPCs com `is_admin()`: admin_create_order, admin_delete_order, admin_get_customer_detail, admin_list_customers, admin_marketing_segments, admin_reports. `set_checkout_enabled` já é só owner.
+- Caixa usa `is_cash_operator()` (owner, admin, manager, gerente, caixa). Fica para a 010.
+- Colunas numéricas cobertas: products (price, compare_at_price, pix_price, promo_price numeric(10,2); weight_kg numeric(10,3); stock, low_stock_threshold, review_count int; rating numeric(2,1)), product_variants (price_override, stock), product_costs (cost_price, mp_fee, shipping_cost, packaging_cost, tax_cost numeric(10,2)), coupons (discount_value, min_order numeric(10,2); max_uses, used_count int), cash_registers.opening_amount, cash_movements.amount, expenses.amount, cash_closings (opening_amount, total_*, expected_cash, counted_cash, difference) numeric(12,2).
+- Vínculo pedido-caixa: `cash_movements.order_id` (índice único `uq_movement_order`).
+- Postgres trata `NaN` como maior que qualquer número: `x >= 0` aceita `NaN`. Nenhum dado atual tem `NaN`.
+
+Decisões aprovadas:
+- Owner: tudo (custos, margens, relatórios, configurações, usuários).
+- Admin: produtos, variações, imagens, categorias e cupons. Sem custos, margens nem relatórios gerenciais.
+- Staff: consulta produtos e estoque, registra pedidos e atualiza status autorizados.
+- Exclusão de pedido: só owner, e nunca de pedido pago ou vinculado ao caixa.
+- Limites: sem NaN/Infinity, 0 a 99.999.999,99; cupom percentual até 100%; diferença do fechamento de caixa pode ser negativa.
+
 ## Pendências futuras (fora deste escopo)
 
 - Devolução de estoque em cancelamentos, com proteção contra duplicidade
