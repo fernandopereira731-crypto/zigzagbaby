@@ -208,9 +208,28 @@ Decisões aprovadas:
 - Exclusão de pedido: só owner, e nunca de pedido pago ou vinculado ao caixa.
 - Limites: sem NaN/Infinity, 0 a 99.999.999,99; cupom percentual até 100%; diferença do fechamento de caixa pode ser negativa.
 
+Revisão dos arquivos (escrita, ainda NÃO aplicada; testes ainda não executados):
+- `009_role_permissions.sql`, `009_rollback.sql`, `009_role_tests.sql` (transação com ROLLBACK no final).
+- Pedidos: políticas de INSERT/SELECT/UPDATE da 002 mantidas. Gatilho `zz_guard_order_update`:
+  - para todos os perfis logados: pedido vinculado ao caixa não muda valores nem pagamento; pedido pago não muda valores nem forma de pagamento; só a owner estorna pagamento;
+  - staff: só muda `status`, nas transições permitidas; não cancela pedido pago ou vinculado ao caixa;
+  - cliente: continua sem política de UPDATE/DELETE; checkout e vínculo (SECURITY DEFINER) não mudam valores e seguem funcionando.
+- Pagamento na entrega: RPC `staff_register_payment(pedido, forma, referência)` para staff e gestão. Trava a linha, aceita só `cash`/`pix`/`card`, recusa pedido já pago, cancelado ou vinculado ao caixa, não altera valores e grava quem registrou em `zz_order_payment_log` (um registro por pedido). Não cria movimentação de caixa.
+- Clientes: leitura direta de `profiles` só pela gestão. Staff usa `staff_search_customers(texto)` (mínimo 2 caracteres, até 20 resultados, só id, nome, telefone e e-mail). `admin_list_customers` e `admin_get_customer_detail` ficam para owner/admin; relatórios e marketing só owner.
+- Exclusão: pedido vinculado ao caixa é bloqueado para qualquer chamador e qualquer status, com mensagem clara. Pedido pago ou em andamento continua bloqueado. Só a owner exclui.
+- Produtos e custos: `product_costs` é apagado em cascata ao excluir produto (FK `on delete cascade`). O gatilho `zz_guard_cost_delete` impede que admin/staff apaguem custos, inclusive por cascata. Produto ou variação que aparece em pedidos não pode ser excluído (desativar). Admin edita produto sem ler nem gravar custos (RLS só owner).
+- Rollback: restaura as 5 RPCs pela definição salva (mantém permissões), volta todas as políticas para `is_admin()`, remove gatilhos, RPCs novas, restrições e funções. Remove `zz_security_fn_backup` só se não houver registros de outras migrações; `zz_order_payment_log` só se vazia (com registros, fica sem acesso pelo app). Nenhum dado de negócio é alterado.
+
+Obrigatório antes da aprovação final de segurança (fora da 009):
+- `app/api/admin/create-customer`: exigir sessão de painel ativa (staff, admin ou owner), validar campos no servidor e só então usar a chave de serviço.
+- `app/api/admin/delete-customer`: exigir owner ativo antes de usar a chave de serviço.
+- Formulário de produtos: não enviar nem exibir custo para quem não é owner (hoje grava em `product_costs`, o que passará a falhar para admin).
+- Tela de pedido manual: trocar a busca de clientes do staff para `staff_search_customers`, e o botão de pagamento para `staff_register_payment`.
+- Revisar leitura de `addresses` e `children_profiles` pelo staff.
+
 ## Pendências futuras (fora deste escopo)
 
-- Devolução de estoque em cancelamentos, com proteção contra duplicidade
+- Devolução de estoque em cancelamentos, com proteção contra duplicidade (idempotente, uma única devolução por pedido). Hoje o cancelamento não devolve estoque, então não há risco de devolução duplicada, mas o estoque fica baixado até ajuste manual.
 - Separação das permissões do caixa e do proprietário
 - Notificações sonoras, Realtime e Web Push
 - CAPTCHA e proteção adicional contra pedidos falsos
