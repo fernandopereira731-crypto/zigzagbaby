@@ -306,6 +306,23 @@ begin
    where id = current_setting('zz.t_pedido')::uuid;
   raise notice 'OK O5 owner pode estornar pagamento não vinculado ao caixa';
 
+  if exists (select 1 from public.zz_order_payment_log
+              where order_id = current_setting('zz.t_pedido')::uuid and reversed_at is null) then
+    raise exception 'FALHOU O5b estorno não marcou o registro de pagamento';
+  end if;
+  perform public.staff_register_payment(current_setting('zz.t_pedido')::uuid, 'pix', 'novo recebimento');
+  select count(*) into v_n from public.zz_order_payment_log where order_id = current_setting('zz.t_pedido')::uuid;
+  if v_n <> 2 then raise exception 'FALHOU O5c histórico esperado 2 registros, há %', v_n; end if;
+  begin
+    perform public.staff_register_payment(current_setting('zz.t_pedido')::uuid, 'pix', null);
+    raise exception 'FALHOU O5d';
+  exception when others then
+    if sqlerrm like 'FALHOU%' then raise; end if;
+    raise notice 'OK O5b-O5d estorno preserva histórico, permite um novo recebimento e barra duplicidade';
+  end;
+  update public.orders set payment_status = 'pending', paid_at = null
+   where id = current_setting('zz.t_pedido')::uuid;
+
   select count(*) into v_n from public.product_costs;
   raise notice 'OK O6 owner lê custos (% linha(s))', v_n;
 

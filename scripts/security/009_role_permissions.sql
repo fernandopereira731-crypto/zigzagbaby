@@ -153,6 +153,15 @@ returns trigger language plpgsql security definer set search_path = public as $$
 declare
   v_linked boolean;
 begin
+  -- Estorno (por qualquer caminho autorizado): mantém o histórico e libera novo recebimento.
+  -- Se uma regra abaixo barrar a alteração, esta marcação é desfeita junto.
+  if old.payment_status = 'paid' and new.payment_status is distinct from 'paid'
+     and to_regclass('public.zz_order_payment_log') is not null then
+    update public.zz_order_payment_log
+       set reversed_at = now(), reversed_by = auth.uid()
+     where order_id = old.id and reversed_at is null;
+  end if;
+
   if auth.uid() is null then
     return new;
   end if;
@@ -284,7 +293,8 @@ revoke all on function public.zz_guard_catalog_delete() from public, anon, authe
 -- ---------------------------------------------------------------
 -- 7) Registro de pagamento recebido (staff e gestão)
 -- ---------------------------------------------------------------
-create table public.zz_order_payment_log (
+-- "if not exists": o rollback preserva a tabela quando há registros; a reaplicação a reaproveita.
+create table if not exists public.zz_order_payment_log (
   id bigint generated always as identity primary key,
   order_id uuid not null references public.orders(id) on delete restrict,
   registered_by uuid not null,
@@ -293,10 +303,16 @@ create table public.zz_order_payment_log (
   amount numeric(10,2) not null,
   created_at timestamptz not null default now()
 );
-create unique index zz_order_payment_log_once on public.zz_order_payment_log (order_id);
+-- Estorno não apaga o registro: marca reversed_at, liberando um novo recebimento legítimo.
+alter table public.zz_order_payment_log add column if not exists reversed_at timestamptz;
+alter table public.zz_order_payment_log add column if not exists reversed_by uuid;
+drop index if exists public.zz_order_payment_log_once;
+create unique index if not exists zz_order_payment_log_active
+  on public.zz_order_payment_log (order_id) where reversed_at is null;
 alter table public.zz_order_payment_log enable row level security;
 revoke all on public.zz_order_payment_log from public, anon, authenticated;
 grant select on public.zz_order_payment_log to authenticated;
+drop policy if exists zz_order_payment_log_select on public.zz_order_payment_log;
 create policy zz_order_payment_log_select on public.zz_order_payment_log
   for select to authenticated using (is_manager());
 

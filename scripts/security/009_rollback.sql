@@ -71,7 +71,8 @@ drop function if exists public.zz_valor_assinado_ok(numeric);
 -- 5) Tabelas da 009.
 --    Backup: removido só se não houver registros de outras migrações.
 --    Registro de pagamentos: removido só se vazio; com registros, é mantido (sem acesso
---    pelo app) para não perder quem registrou cada pagamento.
+--    pelo app) para não perder quem registrou cada pagamento. A reaplicação da 009
+--    reaproveita essa tabela (create if not exists) e restaura índice, política e acesso.
 delete from public.zz_security_fn_backup where migration = '009';
 do $$
 begin
