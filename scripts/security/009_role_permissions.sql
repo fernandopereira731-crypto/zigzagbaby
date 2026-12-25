@@ -12,7 +12,10 @@
 --            (staff_register_payment). Sem custos, relatórios nem dados de marketing.
 --   cliente -> não tem política de UPDATE/DELETE em pedidos; só lê os próprios.
 --              Checkout e vínculo de pedido rodam em funções SECURITY DEFINER e não mudam valores.
--- Chamadas com service role (webhook, rotas de servidor) não passam pelos gatilhos: auth.uid() é nulo.
+-- Chamadas com service role (webhook, rotas de servidor) têm auth.uid() nulo. Elas seguem as
+-- mesmas travas financeiras (pedido pago ou vinculado ao caixa, itens, estorno); só as regras
+-- de papel (staff/admin/owner) não se aplicam. Toda entrada em "pago" gera registro de auditoria.
+-- Tudo roda entre BEGIN e COMMIT: qualquer erro desfaz a migração inteira.
 --
 -- Fora desta etapa: devolução de estoque no cancelamento (hoje não existe; o estoque
 -- continua baixado, sem risco de devolução duplicada) e lógica financeira do caixa (010).
@@ -144,6 +147,8 @@ alter policy profiles_select_own on public.profiles using ((auth.uid() = id) or 
 alter policy zz_orders_delete_admin      on public.orders      using (is_owner());
 alter policy zz_order_items_delete_admin on public.order_items using (is_owner());
 alter policy zz_order_items_update_admin on public.order_items using (is_manager()) with check (is_manager());
+-- Staff cria pedidos só por admin_create_order (SECURITY DEFINER, não depende desta política).
+alter policy zz_order_items_insert_admin on public.order_items with check (is_manager());
 
 -- ---------------------------------------------------------------
 -- 5) Gatilhos de pedidos
@@ -151,24 +156,13 @@ alter policy zz_order_items_update_admin on public.order_items using (is_manager
 create function public.zz_guard_order_update()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare
-  v_linked boolean;
+  v_uid       uuid    := auth.uid();
+  v_linked    boolean := exists (select 1 from public.cash_movements where order_id = old.id);
+  v_to_paid   boolean := new.payment_status = 'paid' and old.payment_status is distinct from 'paid';
+  v_from_paid boolean := old.payment_status = 'paid' and new.payment_status is distinct from 'paid';
+  c_pay_fields constant text[] := array['payment_status','paid_at','payment_method','payment_reference','updated_at'];
 begin
-  -- Estorno (por qualquer caminho autorizado): mantém o histórico e libera novo recebimento.
-  -- Se uma regra abaixo barrar a alteração, esta marcação é desfeita junto.
-  if old.payment_status = 'paid' and new.payment_status is distinct from 'paid'
-     and to_regclass('public.zz_order_payment_log') is not null then
-    update public.zz_order_payment_log
-       set reversed_at = now(), reversed_by = auth.uid()
-     where order_id = old.id and reversed_at is null;
-  end if;
-
-  if auth.uid() is null then
-    return new;
-  end if;
-
-  v_linked := exists (select 1 from public.cash_movements where order_id = old.id);
-
-  -- Regras para todos os perfis logados (inclusive owner e funções SECURITY DEFINER).
+  -- A) Travas financeiras: valem para TODOS, inclusive service role e SECURITY DEFINER.
   if v_linked and (
        (new.subtotal, new.discount, new.shipping, new.total, new.gift_fee,
         new.payment_method, new.payment_status, new.paid_at, new.coupon_code)
@@ -187,12 +181,43 @@ begin
       using errcode = '42501';
   end if;
 
-  if old.payment_status = 'paid' and new.payment_status is distinct from 'paid' and not public.is_owner() then
-    raise exception 'Somente a proprietária pode estornar um pagamento registrado.' using errcode = '42501';
+  -- B) Estorno: só a proprietária logada. O servidor (webhook) nunca regride um pedido pago.
+  --    O registro de auditoria é marcado como estornado (não apagado), liberando novo recebimento.
+  if v_from_paid then
+    if v_uid is null or not public.is_owner() then
+      raise exception 'Somente a proprietária, logada no painel, pode estornar um pagamento registrado.'
+        using errcode = '42501';
+    end if;
+    update public.zz_order_payment_log
+       set reversed_at = now(), reversed_by = v_uid
+     where order_id = old.id and reversed_at is null;
   end if;
 
-  -- Pagamento registrado pela RPC staff_register_payment (validada no servidor).
-  if current_setting('zz.order_payment_rpc', true) = 'on' then
+  -- C) Entrada em "pago": sempre com registro de auditoria.
+  if v_to_paid then
+    if v_uid is null then
+      -- Servidor (webhook do Mercado Pago): o próprio gatilho grava a auditoria.
+      insert into public.zz_order_payment_log
+        (order_id, registered_by, source, payment_method, payment_reference, amount, xact_id)
+      values (new.id, null, 'server', coalesce(new.payment_method, 'desconhecido'),
+              new.payment_reference, new.total, pg_current_xact_id());
+    else
+      -- Usuário logado (qualquer papel, inclusive owner/admin): só pela RPC staff_register_payment,
+      -- que grava a auditoria nesta mesma transação. Ninguém além das funções do banco grava
+      -- em zz_order_payment_log, então essa prova não pode ser forjada pelo app.
+      if not exists (select 1 from public.zz_order_payment_log l
+                      where l.order_id = new.id and l.reversed_at is null and l.source = 'rpc'
+                        and l.registered_by = v_uid and l.xact_id = pg_current_xact_id()) then
+        raise exception 'Para marcar o pedido como pago, use "Registrar pagamento".' using errcode = '42501';
+      end if;
+      if (to_jsonb(new) - c_pay_fields) is distinct from (to_jsonb(old) - c_pay_fields) then
+        raise exception 'O registro de pagamento não pode alterar outros campos do pedido.' using errcode = '42501';
+      end if;
+      return new;
+    end if;
+  end if;
+
+  if v_uid is null then
     return new;
   end if;
 
@@ -247,6 +272,34 @@ end $$;
 create trigger zz_guard_order_delete before delete on public.orders
   for each row execute function public.zz_guard_order_delete();
 
+-- Itens de pedido pago ou vinculado ao caixa: nada entra, muda (produto, variação, quantidade,
+-- preço, nome...) ou sai. Vale para qualquer chamador, inclusive service role.
+create function public.zz_guard_order_items()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_order uuid;
+begin
+  if tg_op = 'UPDATE' then
+    if to_jsonb(new) = to_jsonb(old) then
+      return new;
+    end if;
+    if new.order_id is distinct from old.order_id then
+      raise exception 'Um item não pode ser movido para outro pedido.' using errcode = '42501';
+    end if;
+  end if;
+  v_order := case when tg_op = 'INSERT' then new.order_id else old.order_id end;
+
+  if exists (select 1 from public.orders o where o.id = v_order and o.payment_status = 'paid')
+     or exists (select 1 from public.cash_movements m where m.order_id = v_order) then
+    raise exception 'Pedido pago ou vinculado ao caixa: os itens não podem ser incluídos, alterados ou excluídos.'
+      using errcode = '42501';
+  end if;
+  return case when tg_op = 'DELETE' then old else new end;
+end $$;
+
+create trigger zz_guard_order_items before insert or update or delete on public.order_items
+  for each row execute function public.zz_guard_order_items();
+
 -- ---------------------------------------------------------------
 -- 6) Produtos e custos: impede apagar custos por cascata e apagar
 --    produtos/variações que já aparecem em pedidos (histórico).
@@ -287,6 +340,7 @@ create trigger zz_guard_variant_delete before delete on public.product_variants
 
 revoke all on function public.zz_guard_order_update()   from public, anon, authenticated;
 revoke all on function public.zz_guard_order_delete()   from public, anon, authenticated;
+revoke all on function public.zz_guard_order_items()    from public, anon, authenticated;
 revoke all on function public.zz_guard_cost_delete()    from public, anon, authenticated;
 revoke all on function public.zz_guard_catalog_delete() from public, anon, authenticated;
 
@@ -306,6 +360,14 @@ create table if not exists public.zz_order_payment_log (
 -- Estorno não apaga o registro: marca reversed_at, liberando um novo recebimento legítimo.
 alter table public.zz_order_payment_log add column if not exists reversed_at timestamptz;
 alter table public.zz_order_payment_log add column if not exists reversed_by uuid;
+-- source: 'rpc' (registrado por alguém da equipe) ou 'server' (webhook, sem usuário).
+-- xact_id: transação que gravou o registro; o gatilho de pedidos exige que seja a atual.
+alter table public.zz_order_payment_log alter column registered_by drop not null;
+alter table public.zz_order_payment_log add column if not exists source text not null default 'rpc';
+alter table public.zz_order_payment_log add column if not exists xact_id xid8;
+alter table public.zz_order_payment_log drop constraint if exists zz_order_payment_log_origem;
+alter table public.zz_order_payment_log add constraint zz_order_payment_log_origem check (
+  (source = 'rpc' and registered_by is not null) or (source = 'server' and registered_by is null));
 drop index if exists public.zz_order_payment_log_once;
 create unique index if not exists zz_order_payment_log_active
   on public.zz_order_payment_log (order_id) where reversed_at is null;
@@ -314,7 +376,7 @@ revoke all on public.zz_order_payment_log from public, anon, authenticated;
 grant select on public.zz_order_payment_log to authenticated;
 drop policy if exists zz_order_payment_log_select on public.zz_order_payment_log;
 create policy zz_order_payment_log_select on public.zz_order_payment_log
-  for select to authenticated using (is_manager());
+  for select to authenticated using (is_owner());
 
 create function public.staff_register_payment(p_order_id uuid, p_method text, p_reference text default null)
 returns jsonb language plpgsql security definer set search_path = public as $$
@@ -346,17 +408,18 @@ begin
     raise exception 'Pedido vinculado ao caixa: o pagamento deve ser tratado no caixa.' using errcode = '42501';
   end if;
 
-  perform set_config('zz.order_payment_rpc', 'on', true);
+  -- A auditoria é gravada antes; o gatilho de pedidos só aceita a mudança para "pago"
+  -- se existir este registro, deste usuário, nesta mesma transação.
+  insert into public.zz_order_payment_log
+    (order_id, registered_by, source, payment_method, payment_reference, amount, xact_id)
+  values (p_order_id, auth.uid(), 'rpc', p_method, v_ref, v_order.total, pg_current_xact_id());
+
   update public.orders
      set payment_status = 'paid',
          paid_at = now(),
          payment_method = p_method,
          payment_reference = coalesce(v_ref, payment_reference)
    where id = p_order_id;
-  perform set_config('zz.order_payment_rpc', 'off', true);
-
-  insert into public.zz_order_payment_log (order_id, registered_by, payment_method, payment_reference, amount)
-  values (p_order_id, auth.uid(), p_method, v_ref, v_order.total);
 
   return jsonb_build_object('ok', true, 'order_id', p_order_id, 'payment_method', p_method);
 end $$;

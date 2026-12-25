@@ -84,6 +84,24 @@ begin
   end;
 
   begin
+    perform set_config('zz.order_payment_rpc', 'on', true);
+    update public.orders set payment_status = 'paid', paid_at = now() where id = v_pedido;
+    raise exception 'FALHOU S2b';
+  exception when others then
+    if sqlerrm like 'FALHOU%' then raise; end if;
+    raise notice 'OK S2b configuração de sessão não contorna o gatilho: %', sqlerrm;
+  end;
+
+  begin
+    insert into public.order_items (order_id, product_name, quantity, unit_price, total_price)
+    values (current_setting('zz.t_pedido2')::uuid, 'teste', 1, 1, 1);
+    raise exception 'FALHOU S2c';
+  exception when others then
+    if sqlerrm like 'FALHOU%' then raise; end if;
+    raise notice 'OK S2c staff não inclui itens direto: %', sqlerrm;
+  end;
+
+  begin
     update public.orders set status = 'delivered' where id = v_pedido;
     raise exception 'FALHOU S3';
   exception when others then
@@ -256,6 +274,50 @@ begin
   if v_n > 0 then raise exception 'FALHOU A11 admin excluiu pedido'; end if;
   raise notice 'OK A11 admin não exclui pedidos';
 
+  begin
+    update public.orders set payment_status = 'paid', paid_at = now()
+     where id = current_setting('zz.t_pedido2')::uuid;
+    raise exception 'FALHOU A12';
+  exception when others then
+    if sqlerrm like 'FALHOU%' then raise; end if;
+    raise notice 'OK A12 admin não marca pago sem a RPC (sem auditoria): %', sqlerrm;
+  end;
+
+  if exists (select 1 from public.order_items where order_id = v_pedido) then
+    begin
+      update public.order_items set quantity = quantity + 1 where order_id = v_pedido;
+      raise exception 'FALHOU A13';
+    exception when others then
+      if sqlerrm like 'FALHOU%' then raise; end if;
+      raise notice 'OK A13 itens de pedido pago travados (quantidade): %', sqlerrm;
+    end;
+    begin
+      update public.order_items set unit_price = 0, product_id = null, variant_id = null where order_id = v_pedido;
+      raise exception 'FALHOU A14';
+    exception when others then
+      if sqlerrm like 'FALHOU%' then raise; end if;
+      raise notice 'OK A14 itens de pedido pago travados (preço, produto, variação): %', sqlerrm;
+    end;
+  else
+    raise notice 'PULADO A13-A14 (pedido de teste sem itens)';
+  end if;
+
+  begin
+    insert into public.order_items (order_id, product_name, quantity, unit_price, total_price)
+    values (v_pedido, 'teste', 1, 1, 1);
+    raise exception 'FALHOU A15';
+  exception when others then
+    if sqlerrm like 'FALHOU%' then raise; end if;
+    raise notice 'OK A15 não inclui item em pedido pago: %', sqlerrm;
+  end;
+
+  update public.order_items set quantity = quantity where order_id = current_setting('zz.t_pedido2')::uuid;
+  raise notice 'OK A16 admin edita itens de pedido pendente não vinculado';
+
+  select count(*) into v_n from public.zz_order_payment_log;
+  if v_n > 0 then raise exception 'FALHOU A17 admin leu histórico financeiro'; end if;
+  raise notice 'OK A17 admin não lê o histórico de pagamentos (exclusivo do owner)';
+
   perform set_config('role', 'postgres', true);
 end $$;
 
@@ -320,6 +382,32 @@ begin
     if sqlerrm like 'FALHOU%' then raise; end if;
     raise notice 'OK O5b-O5d estorno preserva histórico, permite um novo recebimento e barra duplicidade';
   end;
+
+  if exists (select 1 from public.order_items where order_id = current_setting('zz.t_pedido')::uuid) then
+    begin
+      delete from public.order_items where order_id = current_setting('zz.t_pedido')::uuid;
+      raise exception 'FALHOU O5e';
+    exception when others then
+      if sqlerrm like 'FALHOU%' then raise; end if;
+      raise notice 'OK O5e nem o owner exclui itens de pedido pago: %', sqlerrm;
+    end;
+  end if;
+
+  if exists (select 1 from public.zz_order_payment_log
+              where order_id = current_setting('zz.t_pedido')::uuid
+                and (source <> 'rpc' or registered_by is null or xact_id is null)) then
+    raise exception 'FALHOU O5f registro da RPC sem origem/usuário/transação';
+  end if;
+  raise notice 'OK O5f owner lê o histórico; registros da RPC têm usuário e transação';
+
+  begin
+    update public.orders set payment_status = 'paid', paid_at = now()
+     where id = current_setting('zz.t_pedido2')::uuid;
+    raise exception 'FALHOU O5g';
+  exception when others then
+    if sqlerrm like 'FALHOU%' then raise; end if;
+    raise notice 'OK O5g nem o owner marca pago sem a RPC: %', sqlerrm;
+  end;
   update public.orders set payment_status = 'pending', paid_at = null
    where id = current_setting('zz.t_pedido')::uuid;
 
@@ -359,6 +447,93 @@ begin
     if sqlerrm like 'FALHOU%' then raise; end if;
     raise notice 'OK C1-C3 cliente não altera, não exclui e não registra pagamento: %', sqlerrm;
   end;
+
+  perform set_config('role', 'postgres', true);
+end $$;
+
+-- SERVIDOR (service role, auth.uid() nulo: webhook / rotas de servidor) ---
+do $$
+declare v_n int; v_pedido uuid := current_setting('zz.t_pedido')::uuid;
+begin
+  perform set_config('request.jwt.claims', json_build_object('role', 'service_role')::text, true);
+  perform set_config('role', 'service_role', true);
+  if auth.uid() is not null then raise exception 'FALHOU R0 auth.uid() deveria ser nulo'; end if;
+
+  update public.orders set payment_status = 'paid', paid_at = now(), payment_reference = 'mp-teste-009'
+   where id = v_pedido and payment_status = 'pending';
+  get diagnostics v_n = row_count;
+  if v_n <> 1 then raise exception 'FALHOU R1 webhook não marcou pago'; end if;
+  if not exists (select 1 from public.zz_order_payment_log
+                  where order_id = v_pedido and reversed_at is null and source = 'server'
+                    and registered_by is null and payment_reference = 'mp-teste-009') then
+    raise exception 'FALHOU R1 pagamento do servidor sem registro de auditoria';
+  end if;
+  raise notice 'OK R1 servidor marca pago e o gatilho grava a auditoria (source=server)';
+
+  begin
+    update public.orders set total = total + 1 where id = v_pedido;
+    raise exception 'FALHOU R2';
+  exception when others then
+    if sqlerrm like 'FALHOU%' then raise; end if;
+    raise notice 'OK R2 servidor não altera valor de pedido pago: %', sqlerrm;
+  end;
+
+  begin
+    update public.orders set payment_status = 'pending', paid_at = null where id = v_pedido;
+    raise exception 'FALHOU R3';
+  exception when others then
+    if sqlerrm like 'FALHOU%' then raise; end if;
+    raise notice 'OK R3 servidor não estorna pagamento: %', sqlerrm;
+  end;
+
+  if exists (select 1 from public.order_items where order_id = v_pedido) then
+    begin
+      update public.order_items set quantity = quantity + 1 where order_id = v_pedido;
+      raise exception 'FALHOU R4';
+    exception when others then
+      if sqlerrm like 'FALHOU%' then raise; end if;
+      raise notice 'OK R4 servidor não altera itens de pedido pago: %', sqlerrm;
+    end;
+    begin
+      delete from public.order_items where order_id = v_pedido;
+      raise exception 'FALHOU R5';
+    exception when others then
+      if sqlerrm like 'FALHOU%' then raise; end if;
+      raise notice 'OK R5 servidor não exclui itens de pedido pago: %', sqlerrm;
+    end;
+  end if;
+
+  update public.orders set status = 'processing' where id = v_pedido;
+  raise notice 'OK R6 servidor segue podendo atualizar status de pedido pago';
+
+  if current_setting('zz.t_vinc') <> '' then
+    begin
+      update public.orders set total = total + 1 where id = current_setting('zz.t_vinc')::uuid;
+      raise exception 'FALHOU R7';
+    exception when others then
+      if sqlerrm like 'FALHOU%' then raise; end if;
+      raise notice 'OK R7 servidor não altera valores de pedido vinculado ao caixa: %', sqlerrm;
+    end;
+    begin
+      update public.orders set payment_status = case when payment_status = 'paid' then 'pending' else 'paid' end
+       where id = current_setting('zz.t_vinc')::uuid;
+      raise exception 'FALHOU R8';
+    exception when others then
+      if sqlerrm like 'FALHOU%' then raise; end if;
+      raise notice 'OK R8 servidor não muda pagamento de pedido vinculado ao caixa: %', sqlerrm;
+    end;
+    if exists (select 1 from public.order_items where order_id = current_setting('zz.t_vinc')::uuid) then
+      begin
+        delete from public.order_items where order_id = current_setting('zz.t_vinc')::uuid;
+        raise exception 'FALHOU R9';
+      exception when others then
+        if sqlerrm like 'FALHOU%' then raise; end if;
+        raise notice 'OK R9 servidor não exclui itens de pedido vinculado ao caixa: %', sqlerrm;
+      end;
+    end if;
+  else
+    raise notice 'PULADO R7-R9 (nenhum pedido vinculado ao caixa)';
+  end if;
 
   perform set_config('role', 'postgres', true);
 end $$;

@@ -40,15 +40,18 @@ alter policy profiles_select_own on public.profiles using ((auth.uid() = id) or 
 alter policy zz_orders_delete_admin      on public.orders      using (is_admin());
 alter policy zz_order_items_delete_admin on public.order_items using (is_admin());
 alter policy zz_order_items_update_admin on public.order_items using (is_admin()) with check (is_admin());
+alter policy zz_order_items_insert_admin on public.order_items with check (is_admin());
 
 -- 3) Gatilhos e funções criados pela 009.
 drop trigger if exists zz_guard_order_update   on public.orders;
 drop trigger if exists zz_guard_order_delete   on public.orders;
+drop trigger if exists zz_guard_order_items    on public.order_items;
 drop trigger if exists zz_guard_cost_delete    on public.product_costs;
 drop trigger if exists zz_guard_product_delete on public.products;
 drop trigger if exists zz_guard_variant_delete on public.product_variants;
 drop function if exists public.zz_guard_order_update();
 drop function if exists public.zz_guard_order_delete();
+drop function if exists public.zz_guard_order_items();
 drop function if exists public.zz_guard_cost_delete();
 drop function if exists public.zz_guard_catalog_delete();
 drop function if exists public.staff_register_payment(uuid, text, text);
